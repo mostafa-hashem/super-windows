@@ -32,10 +32,14 @@ pub struct Theme {
     pub accent: Color,
     pub ink: Color,
     pub danger: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub info: Color,
     pub contrast: bool,
     pub motion_enabled: bool,
     pub field_brush: Handle,
     pub rail_brush: Handle,
+    pub surface_brush: Handle,
 }
 
 impl Theme {
@@ -70,11 +74,12 @@ impl Theme {
         };
         let rail = color(5, rgb(17, 27, 47));
         let field = color(5, rgb(12, 20, 37));
+        let surface = color(5, rgb(19, 30, 51));
         Self {
             background: color(5, rgb(9, 15, 29)),
             glow: color(5, rgb(39, 43, 93)),
             rail,
-            surface: color(5, rgb(19, 30, 51)),
+            surface,
             raised: color(15, rgb(35, 49, 77)),
             field,
             border: color(8, rgb(58, 78, 108)),
@@ -83,10 +88,14 @@ impl Theme {
             accent: color(13, rgb(136, 231, 242)),
             ink: color(14, rgb(10, 27, 44)),
             danger: color(13, rgb(255, 185, 190)),
+            success: color(13, rgb(74, 214, 165)),
+            warning: color(13, rgb(245, 190, 92)),
+            info: color(13, rgb(112, 186, 255)),
             contrast: high_contrast,
             motion_enabled: animation_enabled && !high_contrast,
             field_brush: unsafe { CreateSolidBrush(field) },
             rail_brush: unsafe { CreateSolidBrush(rail) },
+            surface_brush: unsafe { CreateSolidBrush(surface) },
         }
     }
 
@@ -104,13 +113,13 @@ impl Theme {
             DwmSetWindowAttribute(window, 36, (&text as *const Color).cast(), 4);
         }
     }
+}
 
-    pub fn control_colors(&self, dc: Handle, ink: Color, background: Color) {
-        unsafe {
-            SetTextColor(dc, ink);
-            SetBkColor(dc, background);
-            SetBkMode(dc, 1);
-        }
+pub fn apply_dc_colors(dc: Handle, ink: Color, background: Color) {
+    unsafe {
+        SetTextColor(dc, ink);
+        SetBkColor(dc, background);
+        SetBkMode(dc, 1);
     }
 }
 
@@ -119,6 +128,7 @@ impl Drop for Theme {
         unsafe {
             DeleteObject(self.field_brush);
             DeleteObject(self.rail_brush);
+            DeleteObject(self.surface_brush);
         }
     }
 }
@@ -244,6 +254,9 @@ unsafe extern "system" {
     fn ExtSelectClipRgn(dc: Handle, region: Handle, mode: i32) -> i32;
     fn SaveDC(dc: Handle) -> i32;
     fn RestoreDC(dc: Handle, saved: i32) -> i32;
+    fn CreatePen(style: i32, width: i32, color: Color) -> Handle;
+    fn MoveToEx(dc: Handle, x: i32, y: i32, old: Handle) -> i32;
+    fn LineTo(dc: Handle, x: i32, y: i32) -> i32;
 }
 
 #[link(name = "msimg32")]
@@ -391,6 +404,74 @@ impl Canvas {
                 0x10 | 0x800 | 0x40000,
             );
             SelectObject(self.0, old);
+        }
+    }
+
+    pub fn text_right(self, mut area: Rect, text: &str, font: Handle, color: Color) {
+        let text = wide(text);
+        unsafe {
+            let old = SelectObject(self.0, font);
+            SetBkMode(self.0, 1);
+            SetTextColor(self.0, color);
+            DrawTextW(
+                self.0,
+                text.as_ptr(),
+                (text.len() - 1) as i32,
+                &mut area,
+                0x02 | 0x04 | 0x20 | 0x800 | 0x8000,
+            );
+            SelectObject(self.0, old);
+        }
+    }
+
+    pub fn path_text(self, mut area: Rect, text: &str, font: Handle, color: Color) {
+        let text = wide(text);
+        unsafe {
+            let old = SelectObject(self.0, font);
+            SetBkMode(self.0, 1);
+            SetTextColor(self.0, color);
+            DrawTextW(
+                self.0,
+                text.as_ptr(),
+                (text.len() - 1) as i32,
+                &mut area,
+                0x4000 | 0x04 | 0x20 | 0x800,
+            );
+            SelectObject(self.0, old);
+        }
+    }
+
+    pub fn pill(self, area: Rect, text: &str, font: Handle, bg: Color, border: Color, ink: Color) {
+        let radius = (area.height() / 2).max(4);
+        self.glass(area, radius, border, bg, bg);
+        self.text(area, text, font, ink, true);
+    }
+
+    pub fn checkbox(self, area: Rect, checked: bool, theme: &Theme) {
+        let radius = (area.width() / 4).clamp(3, 6);
+        if checked {
+            self.glass(area, radius, theme.accent, theme.accent, theme.accent);
+            let w = area.width();
+            let h = area.height();
+            let x1 = area.left + w * 23 / 100;
+            let y1 = area.top + h * 52 / 100;
+            let x2 = area.left + w * 43 / 100;
+            let y2 = area.top + h * 72 / 100;
+            let x3 = area.left + w * 78 / 100;
+            let y3 = area.top + h * 30 / 100;
+            let pen_w = (w / 8).clamp(2, 3);
+            // Draw a crisp checkmark inside the checked box.
+            unsafe {
+                let pen = CreatePen(0, pen_w, theme.ink);
+                let old = SelectObject(self.0, pen);
+                MoveToEx(self.0, x1, y1, std::ptr::null_mut());
+                LineTo(self.0, x2, y2);
+                LineTo(self.0, x3, y3);
+                SelectObject(self.0, old);
+                DeleteObject(pen);
+            }
+        } else {
+            self.glass(area, radius, theme.border, theme.field, theme.field);
         }
     }
 }

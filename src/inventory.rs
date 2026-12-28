@@ -41,6 +41,8 @@ pub struct App {
     pub uninstaller: Uninstaller,
     pub visible: bool,
     pub artwork: Artwork,
+    pub estimated_bytes: Option<u64>,
+    pub package_family: Option<String>,
 }
 
 impl App {
@@ -204,6 +206,10 @@ fn read_classic(hive: Hive, view: View, key: String) -> io::Result<Option<App>> 
     };
     let location = expanded(&raw_location);
     let location = location.trim_matches('"').trim();
+    let estimated_bytes = entry
+        .dword("EstimatedSize")
+        .filter(|&kb| kb > 0)
+        .map(|kb| u64::from(kb).saturating_mul(1024));
     Ok(Some(App {
         id: Identity::Classic { hive, view, key },
         name,
@@ -213,6 +219,8 @@ fn read_classic(hive: Hive, view: View, key: String) -> io::Result<Option<App>> 
         uninstaller,
         visible,
         artwork: Artwork::Desktop(read_text(&entry, "DisplayIcon")),
+        estimated_bytes,
+        package_family: None,
     }))
 }
 
@@ -396,9 +404,9 @@ fn package_apps() -> io::Result<Vec<App>> {
                 }}
             }}
             if ($external -and !$hasVisibleApp) {{ return }}
-            [Console]::WriteLine(('{{0}}|{{1}}|{{2}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}' -f $pkg.PackageFullName,
+            [Console]::WriteLine(('{{0}}|{{1}}|{{2}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}|{{9}}' -f $pkg.PackageFullName,
                 ($label -replace '[\r\n|]',' '),$pkg.Version,($publisher -replace '[\r\n|]',' '),
-                $appId,$main.InstallLocation,$appLogo,$tileLogo,$packageLogo))
+                $appId,$main.InstallLocation,$appLogo,$tileLogo,$packageLogo,$pkg.PackageFamilyName))
         }}"#
     );
     let output = appx_command(&script)?.output()?;
@@ -421,6 +429,7 @@ fn package_apps() -> io::Result<Vec<App>> {
             app_logo,
             tile_logo,
             package_logo,
+            family,
         ] = columns.as_slice()
         else {
             continue;
@@ -450,6 +459,8 @@ fn package_apps() -> io::Result<Vec<App>> {
                     .filter_map(|asset| package_asset(directory, asset))
                     .collect(),
             },
+            estimated_bytes: None,
+            package_family: (!family.is_empty()).then(|| (*family).to_owned()),
         });
     }
     Ok(apps)
@@ -480,10 +491,10 @@ fn valid_package_id(id: &str) -> bool {
 fn package_removal_script() -> String {
     format!(
         r"$ErrorActionPreference='Stop'
-         $p={APPX_FILTER} | Where-Object PackageFullName -CEQ $env:WINDOWS_CLEAN_PACKAGE
+         $p={APPX_FILTER} | Where-Object PackageFullName -CEQ $env:SUPER_WINDOWS_PACKAGE
          if (!$p) {{ exit 2 }}
-         Remove-AppxPackage -Package $env:WINDOWS_CLEAN_PACKAGE -Confirm:$false
-         if (Get-AppxPackage -PackageTypeFilter Main,Bundle | Where-Object PackageFullName -CEQ $env:WINDOWS_CLEAN_PACKAGE) {{ exit 3 }}"
+         Remove-AppxPackage -Package $env:SUPER_WINDOWS_PACKAGE -Confirm:$false
+         if (Get-AppxPackage -PackageTypeFilter Main,Bundle | Where-Object PackageFullName -CEQ $env:SUPER_WINDOWS_PACKAGE) {{ exit 3 }}"
     )
 }
 
@@ -492,7 +503,7 @@ fn remove_package(id: &str) -> io::Result<UninstallResult> {
         return Ok(UninstallResult::Changed);
     }
     let output = appx_command(&package_removal_script())?
-        .env("WINDOWS_CLEAN_PACKAGE", id)
+        .env("SUPER_WINDOWS_PACKAGE", id)
         .output()?;
     Ok(match output.status.code() {
         Some(0) => UninstallResult::Removed,
@@ -561,8 +572,8 @@ pub fn uninstall(app: &App) -> io::Result<UninstallResult> {
 mod tests {
     use super::*;
 
-    const SMOKE_PREFIX: &str = "WindowsCleanUninstallSmoke-";
-    const SMOKE_EXE: &str = "windows-clean-disposable-uninstaller.exe";
+    const SMOKE_PREFIX: &str = "SuperWindowsUninstallSmoke-";
+    const SMOKE_EXE: &str = "super-windows-disposable-uninstaller.exe";
 
     fn fixture_reg(action: &str, key: &str, args: &[&str]) -> bool {
         Command::new(system_directory().unwrap().join("reg.exe"))
@@ -630,6 +641,8 @@ mod tests {
             },
             visible: true,
             artwork: Artwork::Desktop(String::new()),
+            estimated_bytes: None,
+            package_family: None,
         };
         let make_package = |id: &str, location: &str| App {
             id: Identity::Package(id.to_owned()),
@@ -643,6 +656,8 @@ mod tests {
                 app_id: String::new(),
                 files: Vec::new(),
             },
+            estimated_bytes: None,
+            package_family: None,
         };
         let generic_root = shell::known_folder(&shell::PROGRAM_FILES)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
@@ -705,7 +720,7 @@ mod tests {
             function Remove-AppxPackage {
                 param($Package,[switch]$Confirm)
                 if ($Package -cne 'Fixture.App_1.0.0.0_x64__test' -or $Confirm) { exit 11 }
-                if (!$env:WINDOWS_CLEAN_FIXTURE_KEEP) {
+                if (!$env:SUPER_WINDOWS_FIXTURE_KEEP) {
                     $script:packages = @($script:packages | Where-Object PackageFullName -CNE $Package)
                 }
             }";
@@ -721,8 +736,8 @@ mod tests {
         ] {
             let output = appx_command(&script)
                 .unwrap()
-                .env("WINDOWS_CLEAN_PACKAGE", id)
-                .env("WINDOWS_CLEAN_FIXTURE_KEEP", no_op)
+                .env("SUPER_WINDOWS_PACKAGE", id)
+                .env("SUPER_WINDOWS_FIXTURE_KEEP", no_op)
                 .output()
                 .unwrap();
             assert_eq!(
@@ -757,7 +772,7 @@ mod tests {
         let executable = system_directory().unwrap().join("where.exe");
         let code = shell::uninstall(
             &executable,
-            "windows-clean-deliberately-missing-test-file-84d25b.exe",
+            "super-windows-deliberately-missing-test-file-84d25b.exe",
         )
         .unwrap();
         assert_eq!(code, 1);
@@ -787,7 +802,7 @@ mod tests {
                 "/v",
                 "DisplayName",
                 "/d",
-                "Windows Clean Disposable Test",
+                "Super Windows Disposable Test",
                 "/f"
             ]
         ));

@@ -1,9 +1,9 @@
 [package]
-name = "windows-clean"
+name = "super-windows"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.90"
-description = "A native Windows uninstaller with opt-in leftover cleanup"
+description = "Super Windows: native Windows uninstaller, smart cleaner, and disk analyzer"
 
 [profile.release]
 lto = "thin"

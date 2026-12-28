@@ -9,10 +9,11 @@ use std::os::windows::{
     io::AsRawHandle,
 };
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::inventory::{App, Identity, classic_apps, is_local_path, registration_exists};
 use crate::win::registry::{Hive, Key, View};
-use crate::win::{GetDriveTypeW, Handle, shell, wide};
+use crate::win::{GetDriveTypeW, Handle, shell, storage, wide};
 use settings::Settings;
 
 const REPARSE_POINT: u32 = 0x0400;
@@ -50,6 +51,17 @@ pub enum Kind {
 pub struct PreviewItem {
     pub kind: Kind,
     pub location: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AppSizeReport {
+    pub total_bytes: u64,
+    pub install_bytes: u64,
+    pub data_bytes: u64,
+    pub cache_bytes: u64,
+    pub is_estimate: bool,
+    pub items: Vec<PreviewItem>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +84,13 @@ impl Candidate {
             Self::Settings(settings) => Cow::Owned(settings.display_path()),
         }
     }
+
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::File(candidate) => candidate.bytes,
+            Self::Settings(_) => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +99,7 @@ pub struct FileCandidate {
     path: PathBuf,
     identity: FileIdentity,
     shortcut_target: Option<PathBuf>,
+    bytes: u64,
 }
 
 pub struct Plan {
@@ -141,10 +161,14 @@ impl Plan {
 
     pub fn remaining(&self, app: &App) -> io::Result<Vec<Candidate>> {
         let scope = Scope::after_uninstall(app)?;
+        let cancel = AtomicBool::new(false);
         let mut candidates: Vec<_> = self
             .scan(&scope)?
             .into_iter()
-            .map(Candidate::File)
+            .map(|mut candidate| {
+                candidate.bytes = measure_path(&candidate.path, &cancel);
+                Candidate::File(candidate)
+            })
             .collect();
         if !scope.shared_names {
             candidates.extend(Settings::scan(app).into_iter().map(Candidate::Settings));
@@ -152,6 +176,7 @@ impl Plan {
         Ok(candidates)
     }
 
+    #[cfg(test)]
     fn preview_items(&self, app: &App, scope: &Scope) -> io::Result<Vec<PreviewItem>> {
         let mut items: Vec<_> = self
             .scan(scope)?
@@ -159,12 +184,14 @@ impl Plan {
             .map(|candidate| PreviewItem {
                 kind: candidate.kind,
                 location: candidate.path.to_string_lossy().into_owned(),
+                bytes: 0,
             })
             .collect();
         if !scope.shared_names {
             items.extend(Settings::scan(app).into_iter().map(|settings| PreviewItem {
                 kind: Kind::RegistrySettings,
                 location: settings.display_path(),
+                bytes: 0,
             }));
         }
         Ok(items)
@@ -250,6 +277,7 @@ fn add_candidate(
             path,
             identity,
             shortcut_target: None,
+            bytes: 0,
         });
     }
     Ok(())
@@ -305,6 +333,7 @@ fn find_shortcuts(roots: &[(Kind, PathBuf)]) -> Vec<FileCandidate> {
                     path,
                     identity,
                     shortcut_target: Some(target),
+                    bytes: 0,
                 });
             }
         }
@@ -425,30 +454,16 @@ fn bluestacks_roots(app: &App) -> Vec<PathBuf> {
     paths
 }
 
-struct Scope {
+struct SharedScopeData {
     system: Vec<String>,
     roots: Vec<String>,
-    other_apps: Vec<String>,
+    all_roots: Vec<PathBuf>,
     profile_root: Option<String>,
     shortcut_roots: Vec<String>,
-    shared_names: bool,
 }
 
-impl Scope {
-    fn after_uninstall(app: &App) -> io::Result<Self> {
-        Self::build(app, true)
-    }
-
-    fn for_preview(app: &App) -> io::Result<Self> {
-        Self::build(app, false)
-    }
-
-    fn build(app: &App, require_uninstalled: bool) -> io::Result<Self> {
-        if require_uninstalled && registration_exists(&app.id)? {
-            return Err(io::Error::other(
-                "The selected application is registered again",
-            ));
-        }
+impl SharedScopeData {
+    fn collect() -> io::Result<Self> {
         let windows = shell::known_folder(&shell::WINDOWS)
             .ok_or_else(|| io::Error::other("Windows did not return its protected system path"))?;
         let mut system = vec![windows];
@@ -479,16 +494,63 @@ impl Scope {
             .iter()
             .filter_map(|id| shell::known_folder(id))
             .collect();
-        let roots: Vec<_> = INSTALL_ROOTS
+        let all_roots: Vec<_> = INSTALL_ROOTS
             .iter()
             .filter_map(|id| shell::known_folder(id))
-            .chain(data_roots.iter().cloned())
-            .map(|path| path_key(&path))
+            .chain(data_roots)
             .collect();
+        let roots: Vec<_> = all_roots.iter().map(|path| path_key(path)).collect();
+        Ok(Self {
+            system: system.iter().map(|path| path_key(path)).collect(),
+            roots,
+            all_roots,
+            profile_root: shell::known_folder(&shell::USER_PROFILES).map(|path| path_key(&path)),
+            shortcut_roots: SHORTCUT_ROOTS
+                .iter()
+                .filter_map(|(id, _)| shell::known_folder(id))
+                .map(|path| path_key(&path))
+                .collect(),
+        })
+    }
+}
+
+struct Scope {
+    system: Vec<String>,
+    roots: Vec<String>,
+    other_apps: Vec<String>,
+    profile_root: Option<String>,
+    shortcut_roots: Vec<String>,
+    shared_names: bool,
+}
+
+impl Scope {
+    fn after_uninstall(app: &App) -> io::Result<Self> {
+        let shared = SharedScopeData::collect()?;
+        let classic = classic_apps()?;
+        Self::from_shared(app, &shared, &classic, true)
+    }
+
+    fn for_preview(app: &App) -> io::Result<Self> {
+        let shared = SharedScopeData::collect()?;
+        let classic = classic_apps()?;
+        Self::from_shared(app, &shared, &classic, false)
+    }
+
+    fn from_shared(
+        app: &App,
+        shared: &SharedScopeData,
+        all_classic: &[App],
+        require_uninstalled: bool,
+    ) -> io::Result<Self> {
+        if require_uninstalled && registration_exists(&app.id)? {
+            return Err(io::Error::other(
+                "The selected application is registered again",
+            ));
+        }
         let aliases = app_names(app);
         let mut other_apps = Vec::new();
         let mut shared_names = false;
-        for other in classic_apps()? {
+        for other in all_classic {
             if !require_uninstalled && other.id == app.id {
                 continue;
             }
@@ -497,21 +559,17 @@ impl Scope {
                 .filter(|path| is_local_path(path) && path.components().count() > 2)
             {
                 let location = path_key(location);
-                if !roots.contains(&location) {
+                if !shared.roots.contains(&location) {
                     other_apps.push(location);
                 }
             }
-            if app_names(&other).iter().any(|other_name| {
+            if app_names(other).iter().any(|other_name| {
                 aliases
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(other_name))
             }) {
                 shared_names = true;
-                for base in INSTALL_ROOTS
-                    .iter()
-                    .filter_map(|id| shell::known_folder(id))
-                    .chain(data_roots.iter().cloned())
-                {
+                for base in &shared.all_roots {
                     for name in &aliases {
                         other_apps.push(path_key(&base.join(name)));
                         if let Some(publisher) = safe_name(&app.publisher) {
@@ -522,15 +580,11 @@ impl Scope {
             }
         }
         Ok(Self {
-            system: system.iter().map(|path| path_key(path)).collect(),
-            roots,
+            system: shared.system.clone(),
+            roots: shared.roots.clone(),
             other_apps,
-            profile_root: shell::known_folder(&shell::USER_PROFILES).map(|path| path_key(&path)),
-            shortcut_roots: SHORTCUT_ROOTS
-                .iter()
-                .filter_map(|(id, _)| shell::known_folder(id))
-                .map(|path| path_key(&path))
-                .collect(),
+            profile_root: shared.profile_root.clone(),
+            shortcut_roots: shared.shortcut_roots.clone(),
             shared_names,
         })
     }
@@ -759,6 +813,236 @@ pub struct CleanupResult {
     pub failures: Vec<(String, io::Error)>,
 }
 
+fn measure_path(path: &Path, cancel: &AtomicBool) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let Ok(metadata) = safe_metadata(path) else {
+        return 0;
+    };
+    if metadata.is_dir() {
+        storage::dir_size_fast(path, cancel).0
+    } else if metadata.is_file() {
+        metadata.len()
+    } else {
+        0
+    }
+}
+
+fn sort_preview_items(items: &mut [PreviewItem]) {
+    items.sort_by(|a, b| {
+        let a_reg = a.kind == Kind::RegistrySettings;
+        let b_reg = b.kind == Kind::RegistrySettings;
+        a_reg
+            .cmp(&b_reg)
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.location.to_lowercase().cmp(&b.location.to_lowercase()))
+    });
+}
+
+fn measure_classic(app: &App, plan: &Plan, scope: &Scope, cancel: &AtomicBool) -> AppSizeReport {
+    let mut items = Vec::new();
+    let mut counted_keys = Vec::<String>::new();
+    let mut install_bytes = 0_u64;
+    let mut data_bytes = 0_u64;
+    let mut cache_bytes = 0_u64;
+
+    let mut add_measured = |kind: Kind, path: &Path| {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let key = path_key(path);
+        if counted_keys.iter().any(|prev| overlaps(&key, prev)) {
+            return;
+        }
+        let bytes = measure_path(path, cancel);
+        counted_keys.push(key);
+        match kind {
+            Kind::InstalledFiles | Kind::Shortcut => {
+                install_bytes = install_bytes.saturating_add(bytes);
+            }
+            Kind::AppData | Kind::AndroidData => {
+                data_bytes = data_bytes.saturating_add(bytes);
+            }
+            Kind::Cache => {
+                cache_bytes = cache_bytes.saturating_add(bytes);
+            }
+            Kind::RegistrySettings => {}
+        }
+        items.push(PreviewItem {
+            kind,
+            location: path.to_string_lossy().into_owned(),
+            bytes,
+        });
+    };
+
+    if let Ok(candidates) = plan.scan(scope) {
+        for candidate in candidates {
+            add_measured(candidate.kind, &candidate.path);
+        }
+    }
+
+    if let Some(location) = app.location.as_deref()
+        && scope.allowed(location)
+        && safe_metadata(location).is_ok_and(|meta| meta.is_dir())
+    {
+        add_measured(Kind::InstalledFiles, location);
+    }
+
+    if !scope.shared_names && !cancel.load(Ordering::Relaxed) {
+        for settings in Settings::scan(app) {
+            items.push(PreviewItem {
+                kind: Kind::RegistrySettings,
+                location: settings.display_path(),
+                bytes: 0,
+            });
+        }
+    }
+
+    let mut is_estimate = false;
+    if install_bytes == 0
+        && let Some(est) = app.estimated_bytes.filter(|&bytes| bytes > 0)
+    {
+        install_bytes = est;
+        is_estimate = true;
+    }
+
+    sort_preview_items(&mut items);
+    AppSizeReport {
+        total_bytes: install_bytes
+            .saturating_add(data_bytes)
+            .saturating_add(cache_bytes),
+        install_bytes,
+        data_bytes,
+        cache_bytes,
+        is_estimate,
+        items,
+    }
+}
+
+fn measure_package(app: &App, packages_root: Option<&Path>, cancel: &AtomicBool) -> AppSizeReport {
+    let mut items = Vec::new();
+    let mut install_bytes = 0_u64;
+    let mut data_bytes = 0_u64;
+    let mut cache_bytes = 0_u64;
+
+    if let Some(loc) = app.location.as_deref()
+        && is_local_path(loc)
+        && safe_metadata(loc).is_ok_and(|meta| meta.is_dir())
+    {
+        let bytes = measure_path(loc, cancel);
+        if bytes > 0 {
+            install_bytes = install_bytes.saturating_add(bytes);
+            items.push(PreviewItem {
+                kind: Kind::InstalledFiles,
+                location: loc.to_string_lossy().into_owned(),
+                bytes,
+            });
+        }
+    }
+
+    if let (Some(root), Some(family)) = (packages_root, app.package_family.as_deref())
+        && !family.is_empty()
+        && !family.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    {
+        let pkg_dir = root.join(family);
+        if safe_metadata(&pkg_dir).is_ok_and(|meta| meta.is_dir())
+            && let Ok(entries) = fs::read_dir(&pkg_dir)
+        {
+            for entry in entries.filter_map(Result::ok) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_attributes() & REPARSE_POINT != 0 || !meta.is_dir() {
+                    continue;
+                }
+                let leaf = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let kind = if matches!(leaf.as_str(), "localcache" | "tempstate" | "ac") {
+                    Kind::Cache
+                } else {
+                    Kind::AppData
+                };
+                let bytes = storage::dir_size_fast(&path, cancel).0;
+                if bytes > 0 {
+                    match kind {
+                        Kind::Cache => cache_bytes = cache_bytes.saturating_add(bytes),
+                        _ => data_bytes = data_bytes.saturating_add(bytes),
+                    }
+                    items.push(PreviewItem {
+                        kind,
+                        location: path.to_string_lossy().into_owned(),
+                        bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    sort_preview_items(&mut items);
+    AppSizeReport {
+        total_bytes: install_bytes
+            .saturating_add(data_bytes)
+            .saturating_add(cache_bytes),
+        install_bytes,
+        data_bytes,
+        cache_bytes,
+        is_estimate: false,
+        items,
+    }
+}
+
+pub struct AppSizeScanner {
+    shared: SharedScopeData,
+    classic: Vec<App>,
+    packages_root: Option<PathBuf>,
+}
+
+impl AppSizeScanner {
+    pub fn new(apps: &[App]) -> io::Result<Self> {
+        let shared = SharedScopeData::collect()?;
+        let mut classic = classic_apps()?;
+        for app in apps.iter().filter(|app| app.classic()) {
+            if !classic.iter().any(|existing| existing.id == app.id) {
+                classic.push(app.clone());
+            }
+        }
+        Ok(Self {
+            shared,
+            classic,
+            packages_root: shell::known_folder(&shell::LOCAL_DATA)
+                .map(|local| local.join("Packages")),
+        })
+    }
+
+    pub fn measure(&self, app: &App, cancel: &AtomicBool) -> AppSizeReport {
+        if !app.classic() {
+            return measure_package(app, self.packages_root.as_deref(), cancel);
+        }
+        let Ok(scope) = Scope::from_shared(app, &self.shared, &self.classic, false) else {
+            return AppSizeReport::default();
+        };
+        let plan = Plan::capture(app);
+        measure_classic(app, &plan, &scope, cancel)
+    }
+}
+
+pub fn inspect_app(app: &App, cancel: &AtomicBool) -> io::Result<AppSizeReport> {
+    if !app.classic() {
+        let packages_root =
+            shell::known_folder(&shell::LOCAL_DATA).map(|local| local.join("Packages"));
+        return Ok(measure_package(app, packages_root.as_deref(), cancel));
+    }
+    let scope = Scope::for_preview(app)?;
+    let plan = Plan::capture(app);
+    Ok(measure_classic(app, &plan, &scope, cancel))
+}
+
+#[cfg(test)]
 pub fn preview(app: &App) -> io::Result<Vec<PreviewItem>> {
     if !app.classic() {
         return Ok(Vec::new());
@@ -878,7 +1162,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap();
             let path = std::env::temp_dir().join(format!(
-                "windows-clean-fixture-{}-{}",
+                "super-windows-fixture-{}-{}",
                 std::process::id(),
                 stamp.as_nanos()
             ));
@@ -940,6 +1224,8 @@ mod tests {
             uninstaller: crate::inventory::Uninstaller::Settings,
             visible: true,
             artwork: crate::inventory::Artwork::Desktop(String::new()),
+            estimated_bytes: None,
+            package_family: None,
         };
         let items = plan.preview_items(&app, &scope).unwrap();
         assert_eq!(items.len(), 3);
@@ -971,8 +1257,97 @@ mod tests {
                 app_id: String::new(),
                 files: Vec::new(),
             },
+            estimated_bytes: None,
+            package_family: None,
         };
         assert!(preview(&store_app).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inspect_app_computes_total_size_across_install_data_and_cache() {
+        let fixture = Fixture::new();
+        let install_dir = fixture.0.join("MyApp");
+        let data_dir = fixture.0.join("MyAppData");
+        let cache_dir = data_dir.join("Cache");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(install_dir.join("app.bin"), vec![0_u8; 400]).unwrap();
+        fs::write(data_dir.join("state.db"), vec![0_u8; 250]).unwrap();
+        fs::write(cache_dir.join("cache.bin"), vec![0_u8; 150]).unwrap();
+
+        let app = App {
+            id: Identity::Classic {
+                hive: Hive::User,
+                view: View::Native64,
+                key: "MyAppSizeFixture".to_owned(),
+            },
+            name: "MyApp Size Fixture".to_owned(),
+            version: "1.0".to_owned(),
+            publisher: String::new(),
+            location: Some(install_dir.clone()),
+            uninstaller: crate::inventory::Uninstaller::Settings,
+            visible: true,
+            artwork: crate::inventory::Artwork::Desktop(String::new()),
+            estimated_bytes: Some(9999),
+            package_family: None,
+        };
+        let plan = Plan {
+            roots: vec![
+                (Kind::InstalledFiles, install_dir),
+                (Kind::AppData, data_dir),
+            ],
+            shortcuts: vec![],
+        };
+        let scope = fixture.scope();
+        let cancel = AtomicBool::new(false);
+        let report = measure_classic(&app, &plan, &scope, &cancel);
+        assert_eq!(report.install_bytes, 400);
+        assert_eq!(report.data_bytes, 250);
+        assert_eq!(report.cache_bytes, 150);
+        assert_eq!(report.total_bytes, 800);
+        assert!(!report.is_estimate);
+        assert_eq!(report.items.len(), 3);
+        assert_eq!(report.items[0].bytes, 400);
+        assert_eq!(report.items[1].bytes, 250);
+        assert_eq!(report.items[2].bytes, 150);
+    }
+
+    #[test]
+    fn inspect_app_falls_back_to_registry_estimate_when_install_dir_missing() {
+        let fixture = Fixture::new();
+        let missing = fixture.0.join("MissingInstall");
+        let data_dir = fixture.0.join("AppDataOnly");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("data.bin"), vec![0_u8; 300]).unwrap();
+
+        let app = App {
+            id: Identity::Classic {
+                hive: Hive::User,
+                view: View::Native64,
+                key: "EstimateFallbackFixture".to_owned(),
+            },
+            name: "Estimate Fallback Fixture".to_owned(),
+            version: "1.0".to_owned(),
+            publisher: String::new(),
+            location: Some(missing),
+            uninstaller: crate::inventory::Uninstaller::Settings,
+            visible: true,
+            artwork: crate::inventory::Artwork::Desktop(String::new()),
+            estimated_bytes: Some(2048),
+            package_family: None,
+        };
+        let plan = Plan {
+            roots: vec![(Kind::AppData, data_dir)],
+            shortcuts: vec![],
+        };
+        let scope = fixture.scope();
+        let cancel = AtomicBool::new(false);
+        let report = measure_classic(&app, &plan, &scope, &cancel);
+        assert_eq!(report.install_bytes, 2048);
+        assert_eq!(report.data_bytes, 300);
+        assert_eq!(report.cache_bytes, 0);
+        assert_eq!(report.total_bytes, 2348);
+        assert!(report.is_estimate);
     }
 
     #[test]

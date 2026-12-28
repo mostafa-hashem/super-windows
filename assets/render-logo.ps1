@@ -71,7 +71,7 @@ function New-MasterLogo {
 
 $master = New-MasterLogo
 try {
-    $master.Save((Join-Path $PSScriptRoot 'windows-clean.png'), 'Png')
+    $master.Save((Join-Path $PSScriptRoot 'super-windows.png'), 'Png')
     $sizes = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
     $frames = [System.Collections.Generic.List[byte[]]]::new()
     foreach ($size in $sizes) {
@@ -90,7 +90,7 @@ try {
             $stream.Dispose()
         }
     }
-    $file = [System.IO.File]::Create((Join-Path $PSScriptRoot 'windows-clean.ico'))
+    $file = [System.IO.File]::Create((Join-Path $PSScriptRoot 'super-windows.ico'))
     $writer = [System.IO.BinaryWriter]::new($file)
     try {
         $writer.Write([uint16]0)

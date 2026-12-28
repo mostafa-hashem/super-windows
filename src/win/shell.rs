@@ -15,6 +15,8 @@ pub const ROAMING_DATA: Guid = Guid::new(0x3eb685db, 0x65f9, 0x4cf6, 0xa03ae3ef6
 pub const LOW_DATA: Guid = Guid::new(0xa520a1a4, 0x1780, 0x4ff6, 0xbd18167343c5af16);
 pub const WINDOWS: Guid = Guid::new(0xf38bf404, 0x1d43, 0x42f2, 0x930567de0b28fc23);
 pub const USER_PROFILES: Guid = Guid::new(0x0762d272, 0xc50a, 0x4bb0, 0xa382697dcd729b80);
+pub const PROFILE: Guid = Guid::new(0x5e6c858f, 0x0e22, 0x4760, 0x9afeea3317b67173);
+pub const DOWNLOADS: Guid = Guid::new(0x374de290, 0x123f, 0x4565, 0x916439c4925e467b);
 pub const DESKTOP: Guid = Guid::new(0xb4bfcc3a, 0xdb2c, 0x424c, 0xb0297fe99a87c641);
 pub const PUBLIC_DESKTOP: Guid = Guid::new(0xc4aa340d, 0xf20f, 0x4863, 0xafeff87ef2e6ba25);
 pub const START_MENU_APPS: Guid = Guid::new(0xa77f5d77, 0x2e2b, 0x44c3, 0xa6a2aba601054a51);
@@ -133,12 +135,50 @@ impl Drop for Apartment {
 
 pub fn open_settings() -> io::Result<()> {
     let _apartment = Apartment::new()?;
-    execute(OsStr::new("ms-settings:appsfeatures"), "", None, false).map(|_| ())
+    execute(
+        None,
+        OsStr::new("ms-settings:appsfeatures"),
+        "",
+        None,
+        false,
+    )
+    .map(|_| ())
+}
+
+pub fn launch_elevated(executable: &Path) -> io::Result<()> {
+    let _apartment = Apartment::new()?;
+    execute(
+        Some(OsStr::new("runas")),
+        executable.as_os_str(),
+        "",
+        executable.parent(),
+        false,
+    )
+    .map(|_| ())
+}
+
+pub fn open_disk_cleanup(drive: char) -> io::Result<()> {
+    let _apartment = Apartment::new()?;
+    let system = super::system_directory()?;
+    let tool = system.join("cleanmgr.exe");
+    let args = format!("/d {}", drive.to_ascii_uppercase());
+    execute(None, tool.as_os_str(), &args, Some(&system), false).map(|_| ())
+}
+
+pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
+    let _apartment = Apartment::new()?;
+    let args = if path.components().count() <= 2 && path.is_dir() {
+        format!("\"{}\"", path.display())
+    } else {
+        format!("/select,\"{}\"", path.display())
+    };
+    execute(None, OsStr::new("explorer.exe"), &args, None, false).map(|_| ())
 }
 
 pub fn uninstall(executable: &Path, parameters: &str) -> io::Result<u32> {
     let _apartment = Apartment::new()?;
     let process = execute(
+        None,
         executable.as_os_str(),
         parameters,
         executable.parent(),
@@ -160,11 +200,13 @@ pub fn uninstall(executable: &Path, parameters: &str) -> io::Result<u32> {
 }
 
 fn execute(
+    verb: Option<&OsStr>,
     file: &OsStr,
     parameters: &str,
     directory: Option<&Path>,
     wait: bool,
 ) -> io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    let verb = verb.map(wide);
     let file = wide(file);
     let parameters = wide(parameters);
     let directory = directory.map(wide);
@@ -175,6 +217,7 @@ fn execute(
     if wait {
         info.mask |= 0x0040;
     }
+    info.verb = verb.as_ref().map_or(null(), |value| value.as_ptr());
     info.file = file.as_ptr();
     info.parameters = parameters.as_ptr();
     info.directory = directory.as_ref().map_or(null(), |path| path.as_ptr());
@@ -226,6 +269,11 @@ struct FileOperation {
     was_aborted: unsafe extern "system" fn(Handle, *mut i32) -> i32,
 }
 
+// FOFX_RECYCLEONDELETE | FOF_NOERRORUI | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT.
+// FOFX_EARLYFAILURE is intentionally omitted so locked files are skipped rather than aborting the batch.
+const SILENT_RECYCLE_FLAGS: u32 = 0x0008_0000 | 0x0400 | 0x0040 | 0x0010 | 0x0004;
+const RECYCLE_BATCH_SIZE: usize = 256;
+
 pub fn recycle(path: &Path, owner: usize) -> io::Result<()> {
     let path = wide(path);
     let _apartment = Apartment::new()?;
@@ -242,23 +290,126 @@ pub fn recycle(path: &Path, owner: usize) -> io::Result<()> {
         ))?;
         let item = Interface(item);
         check((table.set_owner)(operation.0, owner as Handle))?;
-        // Ask the shell to recycle and keep its permanent-deletion warning available.
-        check((table.set_flags)(
-            operation.0,
-            0x0008_0000 | 0x4000 | 0x0040 | 0x0010,
-        ))?;
+        check((table.set_flags)(operation.0, SILENT_RECYCLE_FLAGS))?;
         check((table.delete_item)(operation.0, item.0, null_mut()))?;
-        check((table.perform)(operation.0))?;
+        let _ = (table.perform)(operation.0);
         let mut aborted = 0;
         check((table.was_aborted)(operation.0, &mut aborted))?;
         if aborted != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "Windows canceled the file operation",
+                "Windows skipped a locked or unavailable item",
             ));
         }
     }
     Ok(())
+}
+
+const FILE_OPEN_DIALOG_CLASS: Guid = Guid::new(0xdc1c5a9c, 0xe88a, 0x4dde, 0xa5a160f82a20aef7);
+const FILE_DIALOG_IID: Guid = Guid::new(0x42f85136, 0xdb7e, 0x439c, 0x85f1e4075d135fc8);
+
+#[repr(C)]
+struct FileDialogVtbl {
+    unknown: [usize; 3],
+    show: unsafe extern "system" fn(Handle, Handle) -> i32,
+    reserved1: [usize; 5],
+    set_options: unsafe extern "system" fn(Handle, u32) -> i32,
+    get_options: unsafe extern "system" fn(Handle, *mut u32) -> i32,
+    reserved2: [usize; 6],
+    set_title: unsafe extern "system" fn(Handle, *const u16) -> i32,
+    reserved3: [usize; 2],
+    get_result: unsafe extern "system" fn(Handle, *mut Handle) -> i32,
+}
+
+#[repr(C)]
+struct ShellItemVtbl {
+    unknown_and_nav: [usize; 5],
+    get_display_name: unsafe extern "system" fn(Handle, u32, *mut *mut u16) -> i32,
+}
+
+pub fn pick_folder(owner: usize) -> Option<PathBuf> {
+    let _apartment = Apartment::new().ok()?;
+    let dialog = Interface::create(&FILE_OPEN_DIALOG_CLASS, &FILE_DIALOG_IID).ok()?;
+    // FOS_PICKFOLDERS (0x20) | FOS_FORCEFILESYSTEM (0x40) | FOS_PATHMUSTEXIST (0x800).
+    const FOLDER_OPTIONS: u32 = 0x0860;
+    const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+    let title = wide("Select an app or game folder to scan for missing DLLs");
+    // The requested IID fixes both vtable layouts; COM pointers are released via Drop/CoTaskMemFree.
+    unsafe {
+        let vtbl = &**dialog.0.cast::<*const FileDialogVtbl>();
+        let mut opts = 0_u32;
+        if (vtbl.get_options)(dialog.0, &mut opts) < 0 {
+            return None;
+        }
+        if (vtbl.set_options)(dialog.0, opts | FOLDER_OPTIONS) < 0 {
+            return None;
+        }
+        let _ = (vtbl.set_title)(dialog.0, title.as_ptr());
+        if (vtbl.show)(dialog.0, owner as Handle) < 0 {
+            return None;
+        }
+        let mut item = null_mut();
+        if (vtbl.get_result)(dialog.0, &mut item) < 0 || item.is_null() {
+            return None;
+        }
+        let item = Interface(item);
+        let item_vtbl = &**item.0.cast::<*const ShellItemVtbl>();
+        let mut name_ptr = null_mut();
+        let hr = (item_vtbl.get_display_name)(item.0, SIGDN_FILESYSPATH, &mut name_ptr);
+        if hr < 0 || name_ptr.is_null() {
+            return None;
+        }
+        let len = lstrlenW(name_ptr) as usize;
+        let path = PathBuf::from(from_wide(std::slice::from_raw_parts(name_ptr, len)));
+        CoTaskMemFree(name_ptr.cast());
+        (!path.as_os_str().is_empty()).then_some(path)
+    }
+}
+
+pub fn recycle_batch_silent(paths: &[PathBuf], owner: usize) -> io::Result<bool> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let _apartment = Apartment::new()?;
+    let mut any_aborted = false;
+    for chunk in paths.chunks(RECYCLE_BATCH_SIZE) {
+        // The requested IIDs fix the vtable layouts. Each successful call owns one reference.
+        unsafe {
+            let operation = Interface::create(&FILE_OPERATION_CLASS, &FILE_OPERATION_IID)?;
+            let table = &**operation.0.cast::<*const FileOperation>();
+            check((table.set_owner)(operation.0, owner as Handle))?;
+            check((table.set_flags)(operation.0, SILENT_RECYCLE_FLAGS))?;
+            let mut queued = 0_usize;
+            for path in chunk {
+                let path_wide = wide(path);
+                let mut item = null_mut();
+                if SHCreateItemFromParsingName(
+                    path_wide.as_ptr(),
+                    null_mut(),
+                    &SHELL_ITEM_IID,
+                    &mut item,
+                ) >= 0
+                    && !item.is_null()
+                {
+                    let item = Interface(item);
+                    if (table.delete_item)(operation.0, item.0, null_mut()) >= 0 {
+                        queued += 1;
+                    }
+                }
+            }
+            if queued == 0 {
+                continue;
+            }
+            if (table.perform)(operation.0) < 0 {
+                any_aborted = true;
+            }
+            let mut aborted = 0;
+            if (table.was_aborted)(operation.0, &mut aborted) >= 0 && aborted != 0 {
+                any_aborted = true;
+            }
+        }
+    }
+    Ok(any_aborted)
 }
 
 type Query = unsafe extern "system" fn(Handle, *const Guid, *mut Handle) -> i32;

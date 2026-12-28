@@ -1,26 +1,24 @@
-# Windows Clean
+# Super Windows
 
-Windows Clean is a native Rust uninstaller for Windows 10 and 11. The current release target is Windows x64. Desktop programs are read from the current user's and machine's uninstall registrations. Removable Microsoft Store and MSIX packages are listed for the current account.
+Super Windows is a native zero-dependency Rust utility for Windows 10 and 11 (x64) with three modes: **Apps** (uninstaller with opt-in leftover cleanup), **Smart Clean** (system, app, GPU, developer, project build, and duplicate archive cleanup), and **Disk Analyzer** (fixed-drive usage breakdown and largest files explorer).
 
 ## Run
 
-Open **windows-clean.exe**. Search by app name or publisher, or filter the list to desktop or Store apps. Select an app, choose **Uninstall app**, and confirm in the details panel. The app opens the registered desktop uninstaller or asks Windows to remove the selected Store package. Entries with an unsupported removal command open Windows Settings.
+Open **super-windows.exe** and switch modes from the top navigation bar:
 
-Press **Ctrl+F** to search, **F5** to refresh, and **Esc** to cancel a confirmation. Interface motion follows the Windows animation setting. High-contrast mode uses Windows system colors.
+- **Apps**: Search by app name or publisher, filter to desktop or Store apps, uninstall with confirmation, and optionally review leftovers (files, caches, shortcuts, BlueStacks instance disks, and backed-up HKCU registry leaves).
+- **Smart Clean**: Scan temp files, Recycle Bin, Windows upgrade/update caches, GPU shader caches (NVIDIA/D3D), browser caches (cache folders only), Clipchamp/Stremio/G HUB/Google DriveFS caches, Gradle/Pub/Dart/npm/pip/NuGet/VS Code cpptools/Cursor backup, older Android NDK & FVM Flutter SDK versions (newest kept), regenerable project build artifacts (`build`, `target`, `.dart_tool`, `.next`, `__pycache__`, `node_modules`, test emulators), and duplicate archives alongside extracted folders. Choose Recycle Bin (default) or Direct delete, open Windows Disk Cleanup for protected system items (`Windows.old`, `Windows\Panther`), and use **Restart as Admin** when protected folders require elevation.
+- **Disk Analyzer**: View fixed drive usage bars, scan any drive or folder in parallel without traversing reparse points, toggle between **Largest folders** and **Largest files**, double-click folders to drill down, reveal items in File Explorer, or move non-protected items to the Recycle Bin.
 
-The installed-app list loads original artwork from Windows uninstall registrations, desktop shortcuts, matching executables, and Store package assets. Entries without identifiable artwork leave the icon space empty.
+Press **Ctrl+F** to search in Apps mode, **F5** to refresh the active mode, and **Esc** to cancel a confirmation. Interface motion follows the Windows animation setting. High-contrast mode uses Windows system colors.
 
-After Windows confirms desktop removal, check the leftover rows you want to remove. Each row shows its category and full path. Choose **Remove selected** and confirm, or select **Finish** to leave the remaining items in place. Files use Windows' Recycle Bin operation. Windows can show a separate prompt if a file is too large to recycle. The app displays the location of any registry backup it created.
+## Safety
 
-For BlueStacks 4 and 5, the review can show the remaining Android instance data as a separate choice. This includes the local Android apps and their data inside that instance storage. Windows Clean checks the standard profile location and looks for recognizable BlueStacks data at paths registered before uninstall. BlueStacks X and BlueStacks Services can have their own Windows entries. [BlueStacks backup and storage documentation](https://support.bluestacks.com/hc/en-us/articles/360059480692-How-to-backup-and-restore-data-on-BlueStacks-5)
-
-## Cleanup coverage
-
-- App-specific install folders and matches in ProgramData and the current account's AppData folders. The review separates recognizable cache directories from adjacent data.
-- Desktop and Start menu shortcuts with a stored target inside a recognized installation folder.
-- Leaf keys in the current user's Registry when both the publisher and app match an exact key path and no matching desktop app remains. Each selected key requires a .reg backup before removal.
-
-The vendor uninstaller may remove its own files or data before review. Store package data follows Windows package removal behavior. Review covers recognized locations and includes readable leftovers that pass ownership and filesystem checks. Portable apps without a Windows registration, unknown locations, other users' data, shared components, Windows-managed data, and linked directories are outside the cleanup scope. If an uninstaller requires a reboot or leaves its registration behind, this release ends the removal flow before cleanup.
+- Destructive operations require explicit opt-in selection and a separate confirmation step, and run off the UI thread.
+- Files use the Windows Recycle Bin by default; Direct delete is an explicit toggle in Smart Clean.
+- Scanning and cleanup never follow junctions, symlinks, or other reparse points.
+- Protected Windows locations (`Windows`, `System32`, `Program Files`, `ProgramData`, `Users`, profile roots, `$Recycle.Bin`, `System Volume Information`, `Recovery`, `Boot`) are blocked from deletion. Protected Windows upgrade artifacts open Windows Disk Cleanup instead.
+- Registry cleanup in Apps mode backs up each selected key to a `.reg` file before removal.
 
 ## Build and verify
 
@@ -33,12 +31,12 @@ cargo test
 cargo build --release
 ~~~
 
-The executable is at **target/release/windows-clean.exe**. The smoke tests read live registrations, uninstall a disposable desktop registration, and exercise cleanup with a disposable cache folder and Registry key.
+The executable is at **target/release/super-windows.exe**.
 
-The Windows SDK resource compiler embeds the icon from **assets/windows-clean.ico**. The editable generator **assets/render-logo.ps1** also produces the PNG logo.
+The Windows SDK resource compiler embeds the icon from **assets/super-windows.ico**. The editable generator **assets/render-logo.ps1** also produces the PNG logo.
 
 ~~~powershell
 cargo test -- --ignored
 ~~~
 
-BlueStacks coverage uses disposable instance disks and simulated local data. The MSIX script test uses in-memory package records in a separate PowerShell process. Verification with a real BlueStacks installation and a real Store download requires a disposable Windows guest. BlueStacks also needs virtualization support inside the guest. [BlueStacks system requirements](https://support.bluestacks.com/hc/en-us/articles/4415238471053-System-requirements-for-BlueStacks-5-on-Hyper-V-enabled-Windows-10-and-11)
+Ignored integration tests exercise live registrations, disposable uninstallers, Recycle Bin cleanup with synthetic fixtures, and Registry backup/deletion.

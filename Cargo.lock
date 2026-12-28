@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "windows-clean"
+name = "super-windows"
 version = "0.0.1"

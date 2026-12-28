@@ -62,7 +62,7 @@ impl Settings {
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
         let backup = base.join(format!(
-            "Windows Clean Registry Backup {}-{}",
+            "Super Windows Registry Backup {}-{}",
             timestamp.as_nanos(),
             std::process::id()
         ));
@@ -102,7 +102,7 @@ fn registry_vendor_is_specific(vendor: &str) -> bool {
             | "internet explorer"
             | "microsoft corporation"
             | "microsoft windows"
-            | "windows clean"
+            | "super windows"
     )
 }
 
@@ -123,7 +123,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let vendor = format!("WindowsCleanDisposable{}_{nonce}", std::process::id());
+            let vendor = format!("SuperWindowsDisposable{}_{nonce}", std::process::id());
             Self {
                 root: format!(r"HKCU\Software\{vendor}"),
                 vendor,

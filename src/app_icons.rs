@@ -947,7 +947,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let path = std::env::temp_dir().join(format!(
-                "windows-clean-icons-{label}-{}-{nonce}",
+                "super-windows-icons-{label}-{}-{nonce}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();
@@ -1006,6 +1006,8 @@ mod tests {
             },
             visible: true,
             artwork: Artwork::Desktop(String::new()),
+            estimated_bytes: None,
+            package_family: None,
         }
     }
 

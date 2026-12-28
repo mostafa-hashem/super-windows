@@ -1,5 +1,5 @@
-use std::ffi::c_void;
 use std::io;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
 use crate::win::{Handle, from_wide, icons, wide};
@@ -12,9 +12,9 @@ pub const PAINT: u32 = 0x000f;
 pub const ERASE: u32 = 0x0014;
 pub const SETTINGS_CHANGED: u32 = 0x001a;
 pub const DRAW_ITEM: u32 = 0x002b;
-pub const NOTIFY: u32 = 0x004e;
 pub const COLOR_EDIT: u32 = 0x0133;
 pub const COLOR_LIST: u32 = 0x0134;
+pub const COLOR_BTN: u32 = 0x0135;
 pub const COLOR_STATIC: u32 = 0x0138;
 pub const COMMAND: u32 = 0x0111;
 pub const TIMER: u32 = 0x0113;
@@ -23,6 +23,7 @@ pub const TAB: u32 = 0x0001_0000;
 pub const SCROLL_Y: u32 = 0x0020_0000;
 pub const LIST_NOTIFY: u32 = 1;
 pub const LIST_CHANGED: u16 = 1;
+pub const LIST_DBLCLK: u16 = 2;
 pub const EDIT_CHANGED: u16 = 0x0300;
 pub const BUTTON_CLICKED: u16 = 0;
 pub const SELECTED: u32 = 1;
@@ -40,13 +41,6 @@ pub struct DrawItem {
     pub dc: Handle,
     pub bounds: super::glass::Rect,
     data: usize,
-}
-
-#[repr(C)]
-pub struct Notification {
-    pub control: Handle,
-    id: usize,
-    pub code: u32,
 }
 
 #[repr(C)]
@@ -133,6 +127,14 @@ unsafe extern "system" {
     fn GetWindowTextLengthW(window: Handle) -> i32;
     fn ShowScrollBar(window: Handle, bar: i32, show: i32) -> i32;
     fn GetKeyState(key: i32) -> i16;
+    fn GetParent(window: Handle) -> Handle;
+    fn FillRect(dc: Handle, rect: *const super::glass::Rect, brush: Handle) -> i32;
+    fn RedrawWindow(
+        window: Handle,
+        rect: *const super::glass::Rect,
+        region: Handle,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "uxtheme")]
@@ -143,6 +145,8 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetProcAddress(module: Handle, proc_name: *const u8) -> Handle;
 }
 
 #[link(name = "gdi32")]
@@ -163,7 +167,23 @@ unsafe extern "system" {
         pitch: u32,
         family: *const u16,
     ) -> Handle;
+    fn CreateSolidBrush(color: super::glass::Color) -> Handle;
+    fn GetStockObject(index: i32) -> Handle;
     pub fn DeleteObject(object: Handle) -> i32;
+}
+
+type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> isize;
+
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn InitCommonControlsEx(controls: *const CommonControls) -> i32;
+    fn SetWindowSubclass(
+        window: Handle,
+        subclass_proc: SubclassProc,
+        id: usize,
+        ref_data: usize,
+    ) -> i32;
+    fn DefSubclassProc(window: Handle, msg: u32, w: usize, l: isize) -> isize;
 }
 
 #[repr(C)]
@@ -172,9 +192,123 @@ struct CommonControls {
     classes: u32,
 }
 
-#[link(name = "comctl32")]
-unsafe extern "system" {
-    fn InitCommonControlsEx(controls: *const CommonControls) -> i32;
+pub fn enable_dark_mode_app() {
+    // Windows 10 1903+ exposes SetPreferredAppMode at uxtheme.dll ordinal 135.
+    // Value 2 (ForceDark) keeps native scrollbars dark on dark-mode apps.
+    unsafe {
+        let module = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(module, std::ptr::without_provenance(135));
+        if !proc.is_null() {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
+            set_mode(2);
+        }
+    }
+}
+
+pub fn set_list_background(control: Control, color: super::glass::Color) {
+    // Subclass ID 1 stores the exact COLORREF directly in ref_data so WM_ERASEBKGND
+    // never depends on RefCell borrows and can never flash white.
+    unsafe {
+        SetWindowSubclass(control.0, dark_bg_subclass, 1, color as usize);
+    }
+}
+
+pub fn set_list_input(control: Control, check_cmd: u16, enter_cmd: u16, hit_width: i32) {
+    // Pack check command (bits 0..16), enter command (bits 16..32), and hit width (bits 32..48).
+    let packed =
+        (check_cmd as usize) | ((enter_cmd as usize) << 16) | ((hit_width.max(0) as usize) << 32);
+    unsafe {
+        SetWindowSubclass(control.0, list_input_subclass, 2, packed);
+    }
+}
+
+unsafe extern "system" fn dark_bg_subclass(
+    window: Handle,
+    msg: u32,
+    w: usize,
+    l: isize,
+    _id: usize,
+    ref_data: usize,
+) -> isize {
+    if msg == ERASE {
+        let color = ref_data as super::glass::Color;
+        let mut rect = super::glass::Rect::new(0, 0, 0, 0);
+        // Fill the entire client area directly with the theme brush.
+        unsafe {
+            let mut raw = [0_i32; 4];
+            if GetClientRect(window, &mut raw) != 0 {
+                rect.left = raw[0];
+                rect.top = raw[1];
+                rect.right = raw[2];
+                rect.bottom = raw[3];
+            }
+            let brush = CreateSolidBrush(color);
+            FillRect(w as Handle, &rect, brush);
+            DeleteObject(brush);
+        }
+        return 1;
+    }
+    unsafe { DefSubclassProc(window, msg, w, l) }
+}
+
+unsafe extern "system" fn list_input_subclass(
+    window: Handle,
+    msg: u32,
+    w: usize,
+    l: isize,
+    _id: usize,
+    ref_data: usize,
+) -> isize {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const LB_GETCURSEL: u32 = 0x0188;
+    const LB_SETCURSEL: u32 = 0x0186;
+    const LB_ITEMFROMPOINT: u32 = 0x01a9;
+    let check_cmd = (ref_data & 0xffff) as u16;
+    let enter_cmd = ((ref_data >> 16) & 0xffff) as u16;
+    let hit_width = ((ref_data >> 32) & 0xffff) as i32;
+
+    if msg == WM_LBUTTONDOWN && check_cmd != 0 {
+        let x = (l as i16) as i32;
+        if x <= hit_width {
+            unsafe {
+                let res = SendMessageW(window, LB_ITEMFROMPOINT, 0, l) as u32;
+                let outside = (res >> 16) != 0;
+                let idx = (res & 0xffff) as usize;
+                if !outside {
+                    SetFocus(window);
+                    SendMessageW(window, LB_SETCURSEL, idx, 0);
+                    let parent = GetParent(window);
+                    SendMessageW(parent, COMMAND, check_cmd as usize, idx as isize);
+                    return 0;
+                }
+            }
+        }
+    } else if msg == WM_KEYDOWN {
+        if w == 0x20 && check_cmd != 0 {
+            unsafe {
+                let idx = SendMessageW(window, LB_GETCURSEL, 0, 0);
+                if idx >= 0 {
+                    let parent = GetParent(window);
+                    SendMessageW(parent, COMMAND, check_cmd as usize, idx);
+                    return 0;
+                }
+            }
+        } else if w == 0x0d && enter_cmd != 0 {
+            unsafe {
+                let idx = SendMessageW(window, LB_GETCURSEL, 0, 0);
+                if idx >= 0 {
+                    let parent = GetParent(window);
+                    SendMessageW(parent, COMMAND, enter_cmd as usize, idx);
+                    return 0;
+                }
+            }
+        }
+    }
+    unsafe { DefSubclassProc(window, msg, w, l) }
 }
 
 pub fn create_window(
@@ -197,14 +331,14 @@ pub fn create_window(
         }
         let instance = GetModuleHandleW(null());
         let class = WindowClass {
-            style: 0,
+            style: 0x0003,
             procedure,
             class_extra: 0,
             window_extra: 0,
             instance,
             icon: icons::brand(32 * dpi / 96),
             cursor: LoadCursorW(null_mut(), std::ptr::without_provenance(32512)),
-            background: std::ptr::without_provenance_mut(16),
+            background: null_mut(),
             menu: null(),
             name: class_name.as_ptr(),
         };
@@ -302,7 +436,7 @@ impl Control {
     }
 
     pub fn place(self, x: i32, y: i32, width: i32, height: i32) {
-        unsafe { MoveWindow(self.0, x, y, width.max(1), height.max(1), 1) };
+        unsafe { MoveWindow(self.0, x, y, width.max(1), height.max(1), 0) };
     }
 
     pub fn text(self, text: &str) {
@@ -391,72 +525,95 @@ pub fn message(owner: Handle, heading: &str, text: &str) {
     unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide(heading).as_ptr(), 0x0030) };
 }
 
-#[repr(C)]
-struct Column {
-    mask: u32,
-    format: i32,
-    width: i32,
-    text: *const u16,
-    text_max: i32,
-    subitem: i32,
-    image: i32,
-    order: i32,
-    minimum: i32,
-    default_width: i32,
-    ideal: i32,
+pub fn confirm_dialog(owner: Handle, heading: &str, text: &str) -> bool {
+    // MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100); returns IDYES (6).
+    unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide(heading).as_ptr(), 0x0134) == 6 }
 }
 
-#[repr(C)]
-struct Item {
-    mask: u32,
-    item: i32,
-    subitem: i32,
-    state: u32,
-    state_mask: u32,
-    text: *const u16,
-    text_max: i32,
-    image: i32,
-    param: isize,
-    indent: i32,
-    group: i32,
-    columns: u32,
-    column_ptr: *mut u32,
-    column_format: *mut c_void,
-    group_index: i32,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThreeWay {
+    Yes,
+    No,
+    Cancel,
 }
 
-pub fn add_column(list: Control, index: usize, width: i32, title: &str) {
-    let name = wide(title);
-    let column = Column {
-        mask: 6,
-        format: 0,
-        width,
-        text: name.as_ptr(),
-        text_max: 0,
-        subitem: 0,
-        image: 0,
-        order: 0,
-        minimum: 0,
-        default_width: 0,
-        ideal: 0,
-    };
-    list.send(0x1000 + 97, index, &column as *const Column as isize);
-}
-
-pub fn add_checked_row(list: Control, index: usize, category: &str, path: &str) -> bool {
-    let category = wide(category);
-    let path = wide(path);
-    // A zeroed LVITEMW has no optional fields enabled.
-    let mut item: Item = unsafe { std::mem::zeroed() };
-    item.mask = 1;
-    item.item = index as i32;
-    item.text = category.as_ptr();
-    let inserted = list.send(0x1000 + 77, 0, &item as *const Item as isize);
-    if inserted != index as isize {
-        return false;
+pub fn confirm_yes_no_cancel(owner: Handle, heading: &str, text: &str) -> ThreeWay {
+    // MB_YESNOCANCEL (0x03) | MB_ICONQUESTION (0x20); returns IDYES (6) or IDNO (7).
+    match unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide(heading).as_ptr(), 0x0023) } {
+        6 => ThreeWay::Yes,
+        7 => ThreeWay::No,
+        _ => ThreeWay::Cancel,
     }
-    item.subitem = 1;
-    item.text = path.as_ptr();
-    list.send(0x1000 + 116, index, &item as *const Item as isize);
-    true
+}
+
+pub fn hollow_brush() -> Handle {
+    // Stock object 5 is NULL_BRUSH (HOLLOW_BRUSH), valid for the process lifetime.
+    unsafe { GetStockObject(5) }
+}
+
+pub fn redraw_all(window: Handle) {
+    // RDW_INVALIDATE (0x01) | RDW_ALLCHILDREN (0x80), strictly asynchronous so
+    // WM_PAINT and WM_DRAWITEM never fire re-entrantly while STATE is mutably borrowed.
+    unsafe { RedrawWindow(window, null(), null_mut(), 0x0081) };
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: u32,
+    hwnd_owner: Handle,
+    h_instance: Handle,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_cust_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    def_ext: *const u16,
+    cust_data: isize,
+    fn_hook: Handle,
+    template_name: *const u16,
+    pv_reserved: Handle,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+pub fn pick_executable(owner: Handle) -> Option<PathBuf> {
+    let mut file_buf = vec![0_u16; 32768];
+    let filter: Vec<u16> = "Programs & DLLs (*.exe;*.dll)\0*.exe;*.dll\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("Select a program or DLL to inspect");
+    let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
+    ofn.struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = owner;
+    ofn.filter = filter.as_ptr();
+    ofn.file = file_buf.as_mut_ptr();
+    ofn.max_file = file_buf.len() as u32;
+    ofn.title = title.as_ptr();
+    // OFN_FILEMUSTEXIST (0x1000) | OFN_PATHMUSTEXIST (0x0800) | OFN_NOCHANGEDIR (0x0008).
+    ofn.flags = 0x1808;
+    // Buffers live until GetOpenFileNameW returns synchronously.
+    if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+        let path = PathBuf::from(from_wide(&file_buf));
+        (!path.as_os_str().is_empty()).then_some(path)
+    } else {
+        None
+    }
+}
+
+pub fn listbox_selected(list: Control) -> Option<usize> {
+    let row = list.send(0x0188, 0, 0);
+    usize::try_from(row).ok()
 }

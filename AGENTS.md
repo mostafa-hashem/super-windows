@@ -1,4 +1,4 @@
-# Windows Clean project rules
+# Super Windows project rules
 
 Apply the relevant general guidance from the owner's [agent rules](https://github.com/mostafa-hashem/agents-rules) to this native Rust application.
 

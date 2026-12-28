@@ -4,29 +4,29 @@ use std::process::Command;
 
 fn main() {
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bin=windows-clean=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=super-windows=/MANIFEST:EMBED");
         println!(
-            "cargo:rustc-link-arg-bin=windows-clean=/MANIFESTDEPENDENCY:type='win32' \
+            "cargo:rustc-link-arg-bin=super-windows=/MANIFESTDEPENDENCY:type='win32' \
              name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' \
              publicKeyToken='6595b64144ccf1df' language='*'"
         );
-        println!("cargo:rerun-if-changed=assets/windows-clean.ico");
-        println!("cargo:rerun-if-changed=assets/windows-clean.rc");
+        println!("cargo:rerun-if-changed=assets/super-windows.ico");
+        println!("cargo:rerun-if-changed=assets/super-windows.rc");
         println!("cargo:rerun-if-env-changed=RC");
         println!("cargo:rerun-if-env-changed=WindowsSdkVerBinPath");
-        let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("windows-clean.res");
+        let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("super-windows.res");
         let compiler = resource_compiler()
             .expect("Install the Windows SDK resource compiler or set RC to its path");
         let result = Command::new(compiler)
             .current_dir(PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("assets"))
             .args(["/nologo", "/fo"])
             .arg(&output)
-            .arg("windows-clean.rc")
+            .arg("super-windows.rc")
             .status()
             .expect("Run the Windows resource compiler");
         assert!(
             result.success(),
-            "Could not compile the Windows Clean icon resource"
+            "Could not compile the Super Windows icon resource"
         );
         println!("cargo:rustc-link-arg={}", output.display());
     }

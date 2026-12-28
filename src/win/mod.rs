@@ -1,6 +1,8 @@
 pub mod icons;
+pub mod process;
 pub mod registry;
 pub mod shell;
+pub mod storage;
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
