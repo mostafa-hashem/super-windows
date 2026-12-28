@@ -317,7 +317,9 @@ impl State {
             });
         }
         self.controls.hero_scan.show(show);
-        self.controls.hero_scan.enable(show && self.action_worker.is_none() && self.pending.is_none());
+        self.controls
+            .hero_scan
+            .enable(show && self.action_worker.is_none() && self.pending.is_none());
     }
 
     fn apply_scan_stage_visibility(&self, scanning: bool) {
@@ -460,13 +462,16 @@ impl State {
                 }
             }
             if scanning || idle_orb {
+                let hero_orb = glass::Rect::new(
+                    layout.hero.left + layout.s(12),
+                    layout.hero.top + layout.s(12),
+                    layout.s(68),
+                    layout.s(68),
+                );
+                InvalidateRect(self.window, &hero_orb, 0);
                 InvalidateRect(self.window, &layout.review, 0);
                 if show_cta {
                     InvalidateRect(self.controls.hero_scan.0, std::ptr::null(), 0);
-                }
-                if idle_orb {
-                    InvalidateRect(self.controls.empty_title.0, std::ptr::null(), 0);
-                    InvalidateRect(self.controls.empty_help.0, std::ptr::null(), 0);
                 }
             }
             if self.has_any_background_work() {
@@ -1347,7 +1352,7 @@ impl State {
             self.layout();
             return;
         }
-        if self.catalog_worker.is_some() && self.preview_items.is_empty() {
+        if self.catalog_worker.is_some() {
             self.controls.clean.show(false);
             self.controls.done.show(false);
             self.apply_scan_stage_visibility(true);

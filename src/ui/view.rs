@@ -264,11 +264,11 @@ impl Layout {
             (right_width - s(36)).max(s(120)),
             s(28),
         );
-        let scan_d = s(92);
-        let idle_base = review.top + ((review.height() - s(382)) / 2).max(s(6));
+        let scan_d = s(124);
+        let idle_base = review.top + ((review.height() - s(380)) / 2).max(s(4));
         let hero_scan = Rect::new(
             review.left + (review.width() - scan_d) / 2,
-            idle_base + s(284),
+            idle_base + s(250),
             scan_d,
             scan_d,
         );
@@ -294,11 +294,11 @@ impl Layout {
 
     pub fn idle_stage_top(self, with_hero_cta: bool) -> i32 {
         let block_h = if with_hero_cta {
-            self.s(382)
+            self.s(380)
         } else {
-            self.s(216)
+            self.s(190)
         };
-        self.review.top + ((self.review.height() - block_h) / 2).max(self.s(6))
+        self.review.top + ((self.review.height() - block_h) / 2).max(self.s(4))
     }
 
     pub fn s(self, number: i32) -> i32 {
@@ -760,7 +760,7 @@ impl Controls {
             self.empty_title,
             Rect::new(
                 review.left + s(24),
-                idle_top + s(144),
+                idle_top + s(118),
                 review.width() - s(48),
                 s(28),
             ),
@@ -769,7 +769,7 @@ impl Controls {
             self.empty_help,
             Rect::new(
                 review.left + s(32),
-                idle_top + s(176),
+                idle_top + s(148),
                 review.width() - s(64),
                 s(34),
             ),
@@ -1142,7 +1142,8 @@ pub struct Appearance<'a> {
 
 impl Appearance<'_> {
     fn mode_accents(&self, motion: &Motion) -> (Color, Color) {
-        let (from_idx, to_idx, t) = motion.mode_transition(self.theme.motion_enabled, self.mode.index());
+        let (from_idx, to_idx, t) =
+            motion.mode_transition(self.theme.motion_enabled, self.mode.index());
         let (a0, b0) = self.theme.mode_accents(from_idx);
         let (a1, b1) = self.theme.mode_accents(to_idx);
         (mix(a0, a1, t), mix(b0, b1, t))
@@ -1226,13 +1227,17 @@ impl Appearance<'_> {
             c.glass(rail, s(20), t.border, t.rail, t.rail);
             let (hero_top, hero_bottom) = self.hero_colors();
             let reveal = motion.lift(t.motion_enabled);
-            c.glass(
-                hero,
-                s(20),
-                mix(t.border, accent_a, 0.35 + reveal * 0.45),
-                mix(hero_top, accent_a, reveal * 0.14),
-                hero_bottom,
-            );
+            if t.contrast {
+                c.glass(hero, s(20), t.border, t.surface, t.surface);
+            } else {
+                c.glass(
+                    hero,
+                    s(20),
+                    mix(t.border, accent_a, 0.35 + reveal * 0.45),
+                    mix(hero_top, accent_a, reveal * 0.14),
+                    hero_bottom,
+                );
+            }
             c.glass(review, s(20), t.border, t.surface, t.surface);
 
             // Glowing floating mode orb inside the top-left of the hero card.
@@ -1336,6 +1341,18 @@ impl Appearance<'_> {
         if !t.contrast
             && let Some(g) = Graphics::from_hdc(c.0)
         {
+            let cx = tile.left as f32 + tile.width() as f32 * 0.5;
+            let cy = tile.top as f32 + tile.height() as f32 * 0.5;
+            let halo_alpha = (55.0 + pulse * 30.0).round() as u8;
+            let halo_mid = mix(accent_a, accent_b, 0.5);
+            g.fill_radial_glow(
+                cx,
+                cy,
+                s(30) as f32,
+                s(30) as f32,
+                gdiplus::argb(halo_alpha, halo_mid),
+                gdiplus::argb(0, halo_mid),
+            );
             g.draw_glow_pill(
                 tile,
                 s(10) as f32,
@@ -1346,8 +1363,6 @@ impl Appearance<'_> {
                     rim: gdiplus::white_argb(120),
                 },
             );
-            let cx = tile.left as f32 + tile.width() as f32 * 0.5;
-            let cy = tile.top as f32 + tile.height() as f32 * 0.5;
             g.draw_hero_orb(
                 cx,
                 cy,
@@ -1393,13 +1408,13 @@ impl Appearance<'_> {
         let t = self.theme;
         let base_y = self.layout.idle_stage_top(self.show_hero_cta);
         let center_x = review.left + review.width() / 2;
-        let orb_r = s(44) as f32;
+        let orb_r = s(38) as f32;
         let bob = if t.motion_enabled {
-            (elapsed * 2.1).sin() * (s(4) as f32)
+            (elapsed * 2.1).sin() * (s(3) as f32)
         } else {
             0.0
         };
-        let orb_cy = (base_y + s(62)) as f32 + bob;
+        let orb_cy = (base_y + s(48)) as f32 + bob;
 
         if !t.contrast
             && let Some(g) = Graphics::from_hdc(c.0)
@@ -1407,9 +1422,9 @@ impl Appearance<'_> {
             // Soft ambient spotlight behind the floating idle orb.
             g.fill_radial_glow(
                 center_x as f32,
-                orb_cy + s(14) as f32,
-                s(180) as f32,
-                s(132) as f32,
+                orb_cy + s(12) as f32,
+                s(164) as f32,
+                s(112) as f32,
                 gdiplus::argb(42, accent_a),
                 gdiplus::argb(0, accent_a),
             );
@@ -1425,23 +1440,32 @@ impl Appearance<'_> {
                 },
             );
         } else {
-            let mark = Rect::new(center_x - s(28), base_y + s(34), s(56), s(56));
+            let mark = Rect::new(center_x - s(26), base_y + s(22), s(52), s(52));
             c.glass(mark, s(16), t.border, t.raised, t.surface);
             self.paint_checklist(c, mark);
         }
 
         // Mode eyebrow caption directly beneath the orb.
         c.text(
-            Rect::new(review.left + s(24), base_y + s(122), review.width() - s(48), s(18)),
+            Rect::new(
+                review.left + s(24),
+                base_y + s(98),
+                review.width() - s(48),
+                s(18),
+            ),
             self.mode.eyebrow(),
             self.fonts.eyebrow,
-            if t.contrast { t.muted } else { mix(accent_a, t.text, 0.35) },
+            if t.contrast {
+                t.muted
+            } else {
+                mix(accent_a, t.text, 0.35)
+            },
             true,
         );
 
         // Live Disk / Memory / CPU circular ring telemetry cards above the circular Scan CTA.
         if self.show_hero_cta {
-            self.paint_idle_telemetry_cards(c, review, base_y + s(220));
+            self.paint_idle_telemetry_cards(c, review, base_y + s(190));
         }
     }
 
@@ -1450,14 +1474,16 @@ impl Appearance<'_> {
         let t = self.theme;
         let card_gap = s(10);
         let card_w = ((review.width() - s(80) - card_gap * 2) / 3).clamp(s(126), s(168));
-        let card_h = s(52);
+        let card_h = s(50);
         let total_w = card_w * 3 + card_gap * 2;
         let start_x = review.left + (review.width() - total_w) / 2;
 
-        let disk_pct = (self.telemetry.disk_used_ratio * 100.0).round().clamp(0.0, 100.0) as u8;
-        let disk_sub = format!("{} free", copy::format_bytes(self.telemetry.disk_free_bytes));
-        let mem_sub = format!("{} used", copy::format_bytes(self.telemetry.memory_used_bytes));
-        let cpu_sub = format!("{}% load", self.telemetry.cpu_load_percent);
+        let disk_pct = (self.telemetry.disk_used_ratio * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
+        let disk_sub = copy::telemetry_disk_sub(self.telemetry.disk_free_bytes);
+        let mem_sub = copy::telemetry_memory_sub(self.telemetry.memory_used_bytes);
+        let cpu_sub = copy::telemetry_cpu_sub(self.telemetry.cpu_load_percent);
 
         let cards = [
             (
@@ -1660,7 +1686,8 @@ impl Appearance<'_> {
         let col_w = (review.right - col_x - s(24)).max(s(190));
         let card_h = s(44);
         let card_gap = s(8);
-        let list_h = stages.len() as i32 * card_h + (stages.len().saturating_sub(1) as i32) * card_gap;
+        let gaps = stages.len().saturating_sub(1) as i32;
+        let list_h = stages.len() as i32 * card_h + gaps * card_gap;
         let block_h = s(58) + list_h;
         let start_y = (review.top + (review.height() - block_h) / 2).max(review.top + s(48));
 
@@ -1681,7 +1708,8 @@ impl Appearance<'_> {
 
         let cards_top = start_y + s(58);
         for (idx, (stage_title, _)) in stages.iter().enumerate() {
-            let card = Rect::new(col_x, cards_top + idx as i32 * (card_h + card_gap), col_w, card_h);
+            let card_y = cards_top + idx as i32 * (card_h + card_gap);
+            let card = Rect::new(col_x, card_y, col_w, card_h);
             let done = idx < active_stage;
             let active = idx == active_stage;
             if !t.contrast
@@ -1718,16 +1746,18 @@ impl Appearance<'_> {
                 } else {
                     t.muted
                 };
+                let dot_alpha = if active || done { 235 } else { 110 };
                 let dot_x = (card.left + s(18)) as f32;
                 let dot_y = (card.top + card_h / 2) as f32;
-                g.fill_circle(dot_x, dot_y, s(5) as f32, gdiplus::argb(if active || done { 235 } else { 110 }, dot_color));
+                g.fill_circle(dot_x, dot_y, s(5) as f32, gdiplus::argb(dot_alpha, dot_color));
 
                 let badge_cx = (card.right - s(22)) as f32;
                 let badge_cy = dot_y;
                 if done {
                     g.draw_check_badge(badge_cx, badge_cy, s(9) as f32, t.success, t.background);
                 } else if active {
-                    g.draw_activity_spinner(badge_cx, badge_cy, s(8) as f32, (scan_elapsed * 1.15).fract(), t.text);
+                    let phase = (scan_elapsed * 1.15).fract();
+                    g.draw_activity_spinner(badge_cx, badge_cy, s(8) as f32, phase, t.text);
                 } else {
                     g.draw_dotted_circle(badge_cx, badge_cy, s(8) as f32, gdiplus::white_argb(65));
                 }
@@ -1971,46 +2001,54 @@ impl Appearance<'_> {
 
         // Signature circular glowing Scan / Map orb button matching Super Mac.
         if id == HERO_SCAN_ID {
-            canvas.fill(item.bounds, t.surface);
             let title = Control(item.control).read_text().replace('&', "");
-            let cx = item.bounds.left as f32 + item.bounds.width() as f32 * 0.5;
-            let cy = item.bounds.top as f32 + item.bounds.height() as f32 * 0.5;
-            let r = (item.bounds.width().min(item.bounds.height()) as f32 * 0.5 - self.layout.s(4) as f32)
-                .max(12.0);
-            let (c1, c2) = if pressed {
-                (mix(accent_a, t.background, 0.22), mix(accent_b, t.background, 0.22))
-            } else {
-                (mix(accent_a, 0x00ff_ffff, hot * 0.12), mix(accent_b, 0x00ff_ffff, hot * 0.10))
-            };
-            if !t.contrast
-                && let Some(g) = Graphics::from_hdc(canvas.0)
-            {
-                let pulse = 0.5 + 0.5 * (motion.elapsed_secs(t.motion_enabled) * 2.5).sin();
-                g.draw_scan_orb_button(
-                    cx,
-                    cy,
-                    r,
-                    GlowStyle {
-                        start: c1,
-                        end: c2,
-                        glow_strength: (0.48 + pulse * 0.18 + hot * 0.34).min(1.0),
-                        rim: if focused {
-                            gdiplus::white_argb(240)
-                        } else {
-                            gdiplus::white_argb(145)
+            let pulse = 0.5 + 0.5 * (motion.elapsed_secs(t.motion_enabled) * 2.5).sin();
+            canvas.buffered(item.bounds, |c, area| {
+                c.fill(area, t.surface);
+                let cx = area.width() as f32 * 0.5;
+                let cy = area.height() as f32 * 0.5;
+                let r = (area.width().min(area.height()) as f32 * 0.355).max(12.0);
+                let (c1, c2) = if pressed {
+                    (
+                        mix(accent_a, t.background, 0.22),
+                        mix(accent_b, t.background, 0.22),
+                    )
+                } else {
+                    (
+                        mix(accent_a, 0x00ff_ffff, hot * 0.12),
+                        mix(accent_b, 0x00ff_ffff, hot * 0.10),
+                    )
+                };
+                if !t.contrast
+                    && let Some(g) = Graphics::from_hdc(c.0)
+                {
+                    g.draw_scan_orb_button(
+                        cx,
+                        cy,
+                        r,
+                        GlowStyle {
+                            start: c1,
+                            end: c2,
+                            glow_strength: (0.48 + pulse * 0.18 + hot * 0.34).min(1.0),
+                            rim: if focused {
+                                gdiplus::white_argb(240)
+                            } else {
+                                gdiplus::white_argb(145)
+                            },
                         },
-                    },
-                );
-            } else {
-                canvas.glass(
-                    item.bounds.inset(self.layout.s(4)),
-                    r as i32,
-                    if focused { t.accent } else { t.border },
-                    c1,
-                    c2,
-                );
-            }
-            canvas.text(item.bounds, &title, self.fonts.scan_btn, t.ink, true);
+                    );
+                } else {
+                    let inset = ((area.width() as f32 * 0.5 - r).round() as i32).max(2);
+                    c.glass(
+                        area.inset(inset),
+                        r as i32,
+                        if focused { t.accent } else { t.border },
+                        c1,
+                        c2,
+                    );
+                }
+                c.text(area, &title, self.fonts.scan_btn, t.ink, true);
+            });
             return;
         }
 
@@ -2028,7 +2066,6 @@ impl Appearance<'_> {
         ) || (id == CLEAN_MODE_ID && self.delete_mode == DeleteMode::Permanent);
         let admin_highlight = id == ADMIN_ID && self.elevated;
         let colors = self.backdrop(id, item.bounds.height(), motion);
-        canvas.gradient(item.bounds, colors.0, colors.1, true);
         let is_mode_tab = matches!(
             id,
             MODE_APPS_ID | MODE_CLEAN_ID | MODE_ANALYZER_ID | MODE_REPAIR_ID
@@ -2043,40 +2080,55 @@ impl Appearance<'_> {
         let title = Control(item.control).read_text().replace('&', "");
 
         // Vibrant GDI+ gradient pills for active mode tabs and primary scan/action buttons.
-        if !t.contrast
-            && !inactive
-            && (active_pill || is_primary_scan)
-            && let Some(g) = Graphics::from_hdc(canvas.0)
-        {
+        if !t.contrast && !inactive && (active_pill || is_primary_scan) {
             let (start, end) = if pressed {
-                (mix(accent_a, t.background, 0.22), mix(accent_b, t.background, 0.22))
+                (
+                    mix(accent_a, t.background, 0.22),
+                    mix(accent_b, t.background, 0.22),
+                )
             } else {
-                (mix(accent_a, 0x00ff_ffff, hot * 0.14), mix(accent_b, 0x00ff_ffff, hot * 0.12))
+                (
+                    mix(accent_a, 0x00ff_ffff, hot * 0.14),
+                    mix(accent_b, 0x00ff_ffff, hot * 0.12),
+                )
             };
-            g.draw_glow_pill(
-                area,
-                radius as f32,
-                GlowStyle {
-                    start,
-                    end,
-                    glow_strength: if active_pill { 0.42 + hot * 0.20 } else { 0.26 + hot * 0.28 },
-                    rim: if focused {
-                        gdiplus::white_argb(235)
-                    } else {
-                        gdiplus::white_argb(120)
-                    },
-                },
-            );
-            drop(g);
-            canvas.text(
-                item.bounds.inset(margin + 2),
-                &title,
-                self.fonts.body_bold,
-                t.ink,
-                true,
-            );
+            let glow_strength = if active_pill {
+                0.42 + hot * 0.20
+            } else {
+                0.26 + hot * 0.28
+            };
+            let rim = if focused {
+                gdiplus::white_argb(235)
+            } else {
+                gdiplus::white_argb(120)
+            };
+            canvas.buffered(item.bounds, |c, local| {
+                c.gradient(local, colors.0, colors.1, true);
+                let pill_rect = local.inset(margin);
+                if let Some(g) = Graphics::from_hdc(c.0) {
+                    g.draw_glow_pill(
+                        pill_rect,
+                        radius as f32,
+                        GlowStyle {
+                            start,
+                            end,
+                            glow_strength,
+                            rim,
+                        },
+                    );
+                }
+                c.text(
+                    local.inset(margin + 2),
+                    &title,
+                    self.fonts.body_bold,
+                    t.ink,
+                    true,
+                );
+            });
             return;
         }
+
+        canvas.gradient(item.bounds, colors.0, colors.1, true);
 
         let base = if inactive && active_pill {
             mix(t.surface, accent_a, 0.30)

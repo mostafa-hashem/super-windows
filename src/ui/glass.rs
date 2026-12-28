@@ -332,6 +332,43 @@ impl Canvas {
         }
     }
 
+    pub fn buffered(self, bounds: Rect, draw: impl FnOnce(Self, Rect)) {
+        let w = bounds.width().max(1);
+        let h = bounds.height().max(1);
+        let local = Rect::new(0, 0, w, h);
+        // Temporary compatible DC/bitmap isolate GDI+ and GDI text draws before a single BitBlt.
+        unsafe {
+            let buffer = CreateCompatibleDC(self.0);
+            let bitmap = CreateCompatibleBitmap(self.0, w, h);
+            if buffer.is_null() || bitmap.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                if !buffer.is_null() {
+                    DeleteDC(buffer);
+                }
+                draw(self, bounds);
+                return;
+            }
+            let old = SelectObject(buffer, bitmap);
+            draw(Self(buffer), local);
+            BitBlt(
+                self.0,
+                bounds.left,
+                bounds.top,
+                w,
+                h,
+                buffer,
+                0,
+                0,
+                0x00cc_0020,
+            );
+            SelectObject(buffer, old);
+            DeleteObject(bitmap);
+            DeleteDC(buffer);
+        }
+    }
+
     pub fn fill(self, bounds: Rect, color: Color) {
         unsafe {
             let brush = CreateSolidBrush(color);
@@ -356,13 +393,14 @@ impl Canvas {
 
     pub fn glass(self, bounds: Rect, radius: i32, rim: Color, from: Color, to: Color) {
         if let Some(g) = Graphics::from_hdc(self.0) {
+            let highlight = if from != to || rim != from { 28 } else { 0 };
             g.glass_card(
                 bounds,
                 radius.max(0) as f32,
                 gdiplus::argb(255, from),
                 gdiplus::argb(255, to),
-                gdiplus::argb(220, rim),
-                28,
+                gdiplus::argb(255, rim),
+                highlight,
             );
             return;
         }
@@ -627,8 +665,9 @@ impl Motion {
     }
 
     pub fn recent_mode_switch(&self) -> bool {
-        self.mode_switch
-            .is_some_and(|(_, _, start)| start.elapsed() < Self::MODE_SWITCH + Duration::from_millis(32))
+        self.mode_switch.is_some_and(|(_, _, start)| {
+            start.elapsed() < Self::MODE_SWITCH + Duration::from_millis(32)
+        })
     }
 
     pub fn hover(&mut self) {

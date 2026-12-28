@@ -242,7 +242,7 @@ impl Path {
         let x = rect.left as f32;
         let y = rect.top as f32;
         let path = Self::new()?;
-        // Four quarter arcs connected implicitly in clockwise order form a closed rounded rectangle.
+        // Four quarter arcs form a closed rounded rectangle in clockwise order.
         unsafe {
             GdipAddPathArc(path.0, x, y, d, d, 180.0, 90.0);
             GdipAddPathArc(path.0, x + w - d, y, d, d, 270.0, 90.0);
@@ -590,18 +590,24 @@ impl Graphics {
         unsafe { GdipDrawLine(self.0, pen.0, x1, y1, x2, y2) };
     }
 
-    /// Draws a glowing pill or circular button with soft ambient halo and glass specular sheen.
+    /// Draws a glowing pill button with an inner top radial sheen and crisp rim.
     pub fn draw_glow_pill(&self, rect: Rect, radius: f32, style: GlowStyle) {
         let cx = rect.left as f32 + rect.width() as f32 * 0.5;
         let cy = rect.top as f32 + rect.height() as f32 * 0.5;
-        let rx = rect.width() as f32 * 0.68;
-        let ry = rect.height() as f32 * 0.72;
+        let w = rect.width() as f32;
+        let h = rect.height() as f32;
+        self.fill_round_rect_diagonal(rect, radius, argb(248, style.start), argb(248, style.end));
         if style.glow_strength > 0.01 {
-            let alpha = (style.glow_strength.clamp(0.0, 1.0) * 110.0).round() as u8;
-            let glow_color = mix(style.start, style.end, 0.5);
-            self.fill_radial_glow(cx, cy, rx, ry, argb(alpha, glow_color), argb(0, glow_color));
+            let alpha = (style.glow_strength.clamp(0.0, 1.0) * 90.0).round() as u8;
+            self.fill_radial_glow(
+                cx,
+                cy - h * 0.25,
+                (w * 0.48).max(1.0),
+                (h * 0.55).max(1.0),
+                white_argb(alpha),
+                white_argb(0),
+            );
         }
-        self.fill_round_rect_diagonal(rect, radius, argb(245, style.start), argb(245, style.end));
         let top_sheen = Rect::new(
             rect.left + 2,
             rect.top + 2,
@@ -628,7 +634,14 @@ impl Graphics {
     pub fn draw_scan_orb_button(&self, cx: f32, cy: f32, r: f32, style: GlowStyle) {
         let glow_alpha = (style.glow_strength.clamp(0.0, 1.0) * 125.0).round() as u8;
         let mid = mix(style.start, style.end, 0.45);
-        self.fill_radial_glow(cx, cy, r * 1.55, r * 1.55, argb(glow_alpha, mid), argb(0, mid));
+        self.fill_radial_glow(
+            cx,
+            cy,
+            r * 1.38,
+            r * 1.38,
+            argb(glow_alpha, mid),
+            argb(0, mid),
+        );
         self.fill_circle_gradient(cx, cy, r, argb(252, style.start), argb(252, style.end));
         // Soft top-left specular crescent inside the circular button.
         let sheen_r = r * 0.80;
@@ -726,7 +739,9 @@ impl Graphics {
         );
 
         match style.kind {
-            OrbKind::SmartClean => self.draw_orb_sparkle(cx, cy, radius, style.primary, style.secondary),
+            OrbKind::SmartClean => {
+                self.draw_orb_sparkle(cx, cy, radius, style.primary, style.secondary)
+            }
             OrbKind::Apps => self.draw_orb_tiles(cx, cy, radius, style.primary, style.secondary),
             OrbKind::DiskAnalyzer => {
                 self.draw_orb_rings(cx, cy, radius, style.primary, style.secondary)
@@ -768,10 +783,12 @@ impl Graphics {
 
     fn draw_orb_tiles(&self, cx: f32, cy: f32, radius: f32, primary: Color, secondary: Color) {
         let s = radius * 0.72;
-        for (idx, (ox, oy, alpha)) in [(-0.22_f32, -0.14_f32, 110_u8), (-0.06, -0.04, 155), (0.10, 0.08, 225)]
-            .into_iter()
-            .enumerate()
-        {
+        let layers = [
+            (-0.22_f32, -0.14_f32, 110_u8),
+            (-0.06, -0.04, 155),
+            (0.10, 0.08, 225),
+        ];
+        for (idx, (ox, oy, alpha)) in layers.into_iter().enumerate() {
             let rect = Rect::new(
                 (cx + ox * radius - s * 0.45).round() as i32,
                 (cy + oy * radius - s * 0.45).round() as i32,

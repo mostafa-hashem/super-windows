@@ -22,6 +22,18 @@ pub const HERO_BTN_MAP: &str = "Map";
 pub const TELEMETRY_DISK: &str = "Disk";
 pub const TELEMETRY_MEMORY: &str = "Memory";
 pub const TELEMETRY_CPU: &str = "CPU";
+
+pub fn telemetry_disk_sub(free_bytes: u64) -> String {
+    format!("{} free", format_bytes(free_bytes))
+}
+
+pub fn telemetry_memory_sub(used_bytes: u64) -> String {
+    format!("{} used", format_bytes(used_bytes))
+}
+
+pub fn telemetry_cpu_sub(load_percent: u8) -> String {
+    format!("{load_percent}% load")
+}
 pub const RESTART_ADMIN: &str = "Restart as Admin";
 pub const ADMIN_BADGE: &str = "Admin";
 
