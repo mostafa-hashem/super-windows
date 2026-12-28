@@ -1,0 +1,33 @@
+---
+description: Super Mac–inspired obsidian-glass design system, GDI+ rendering, and scan animations for Super Windows
+globs: src/ui/**
+alwaysApply: false
+---
+
+# Super Windows — Design System & Animations
+
+## Visual identity
+
+- Use the obsidian-velvet dark theme in `src/ui/glass.rs` with frosted-glass rounded cards, crisp 1px glass rims, subtle top specular highlights, and radial ambient nebula glows.
+- Keep all palette literals inside `Theme::system()` and `Theme::mode_accents()` — never scatter raw RGB values across drawing routines.
+- Per-mode accent pairs crossfade smoothly (`320ms` ease-out cubic) on mode switches:
+  - **Apps:** Royal Indigo -> Violet
+  - **Smart Clean:** Cosmic Purple -> Magenta (emerald badges for safe/done)
+  - **Disk Analyzer:** Space Lens Cyan -> Orchid
+  - **System Repair:** Protection Sky -> Emerald
+
+## Signature graphics & animations (`src/ui/gdiplus.rs`)
+
+- Render anti-aliased shapes via Windows built-in `gdiplus.dll` (zero external crates). Always drop `gdiplus::Graphics` before issuing GDI `DrawTextW` calls on the same `HDC`.
+- Always pass `WRAP_TILE_FLIP_XY` to `GdipCreateLineBrush` and guard against identical start/end points.
+- Convert Win32 `COLORREF` (`0x00BBGGRR`) to GDI+ `ARGB` (`0xAARRGGBB`) through `gdiplus::argb()`.
+- **Floating Hero Orb:** Translucent glass sphere with breathing halo, top-left white specular crescent, bottom-right bounce rim, and mode-specific center emblem (sparkle, layered glass tiles, concentric arcs, or shield with checkmark).
+- **Orbital Dual-Ring Scan Animation:** Shown during active mode scans — two staggered expanding radar ripples, translucent track ring, clockwise gradient comet arc (`118°`) with bloom pass and bright white comet head, counter-clockwise inner accent arc (`58°`), and right-side stacked scan stage checklist cards (completed emerald check, active 8-spoke spinner, pending dotted circle).
+- **Idle Ready Stage:** Floating orb, mode eyebrow, title/subtitle, 3 live Disk/Memory/CPU circular ring cards, and a glowing circular native owner-drawn `HERO_SCAN_ID` button (`Scan` / `Map`).
+- **Live Footer Telemetry:** Always show compact Disk / Memory / CPU percentage bars on the right side of the footer when window width allows.
+
+## Accessibility & DPI
+
+- Scale every coordinate, font, radius, and padding through `Layout::s()` using the system DPI. Ensure zero clipping or overlap at minimum window size (`980x660` logical px).
+- In Windows High-Contrast mode (`theme.contrast`), use `GetSysColor` tokens, disable decorative glows/gradients, and disable motion.
+- Honor `SPI_GETCLIENTAREAANIMATION` (`theme.motion_enabled`) for all animation timers and transitions.

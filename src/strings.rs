@@ -8,10 +8,20 @@ use crate::repair::{
 use crate::win::process::BlockingApp;
 
 pub const TITLE: &str = "Super Windows";
+pub const BRAND_SUBTITLE: &str = "Care for your PC";
 pub const MODE_APPS: &str = "Apps";
 pub const MODE_CLEAN: &str = "Smart Clean";
 pub const MODE_ANALYZER: &str = "Disk Analyzer";
 pub const MODE_REPAIR: &str = "System Repair";
+pub const EYEBROW_APPS: &str = "APPLICATIONS";
+pub const EYEBROW_CLEAN: &str = "SMART CLEAN";
+pub const EYEBROW_ANALYZER: &str = "SPACE LENS";
+pub const EYEBROW_REPAIR: &str = "SYSTEM REPAIR";
+pub const HERO_BTN_SCAN: &str = "Scan";
+pub const HERO_BTN_MAP: &str = "Map";
+pub const TELEMETRY_DISK: &str = "Disk";
+pub const TELEMETRY_MEMORY: &str = "Memory";
+pub const TELEMETRY_CPU: &str = "CPU";
 pub const RESTART_ADMIN: &str = "Restart as Admin";
 pub const ADMIN_BADGE: &str = "Admin";
 
@@ -84,7 +94,6 @@ pub const SHOW_IN_EXPLORER: &str = "Show in Explorer";
 pub const CLEAN_ITEMS_TITLE: &str = "Reclaimable items";
 pub const CLEAN_ITEMS_HELP: &str = "Review items carefully and check the ones you want to remove.";
 pub const CLEAN_EMPTY_TITLE: &str = "Ready to scan";
-pub const CLEAN_SCANNING_TITLE: &str = "Scanning your PC…";
 pub const CLEAN_EMPTY_HELP: &str =
     "Click Scan PC to find temp files, app caches, developer artifacts, and duplicate archives.";
 pub const CLEAN_NONE_TITLE: &str = "Nothing found in this category";
@@ -111,7 +120,6 @@ pub const RECYCLE_ITEM: &str = "Recycle item";
 pub const ANALYZER_TITLE: &str = "Storage breakdown";
 pub const ANALYZER_HELP: &str = "Double-click any folder to drill down into its contents.";
 pub const ANALYZER_EMPTY_TITLE: &str = "Select a drive to analyze";
-pub const ANALYZER_SCANNING_TITLE: &str = "Analyzing disk usage…";
 pub const ANALYZER_EMPTY_HELP: &str =
     "Pick a drive on the left and click Scan drive to see where disk space is going.";
 pub const CONFIRM_RECYCLE_PATH: &str = "Move this item to the Recycle Bin?";
@@ -137,11 +145,42 @@ pub const REPAIR_HEALTHY_HELP: &str =
 pub const VERIFY_WINDOWS_SFC: &str = "Verify Windows (SFC)";
 pub const SFC_ADMIN_TITLE: &str = "Administrator privileges required";
 pub const SFC_ADMIN_PROMPT: &str = "Microsoft's Windows System File Checker (sfc /verifyonly) requires administrator privileges to inspect protected system files.\n\nRestart Super Windows as Administrator now?";
-pub const SFC_SCANNING_TITLE: &str = "Verifying Windows system files…";
-pub const SFC_SCANNING_HELP: &str = "Running official Microsoft sfc /verifyonly (read-only). This may take 1–3 minutes; you can switch tabs while it runs.";
 pub const SFC_RUNNING: &str = "Running Microsoft Windows Integrity Check (sfc /verifyonly)…";
 pub const SFC_RESULT_TITLE: &str = "Windows Integrity Check (SFC)";
-pub const REPAIR_SCANNING_TITLE: &str = "Scanning runtimes & system DLLs…";
+
+pub const CLEAN_SCAN_STAGES: [(&str, &str); 5] = [
+    ("System & Temp", "Checking temp folders and Recycle Bin"),
+    ("App & GPU Caches", "Inspecting browser and shader caches"),
+    ("Developer Caches", "Scanning Gradle, Pub, npm, pip, and NuGet"),
+    ("Project Build Junk", "Locating regenerable build artifacts"),
+    ("Duplicate Archives", "Matching archives to extracted folders"),
+];
+
+pub const DISK_SCAN_STAGES: [(&str, &str); 4] = [
+    ("Drive Layout", "Reading fixed volume capacity"),
+    ("Folder Tree", "Walking top-level directories safely"),
+    ("Parallel Sizing", "Measuring nested folders without reparse loops"),
+    ("Largest Files", "Ranking biggest space consumers"),
+];
+
+pub const REPAIR_SCAN_STAGES: [(&str, &str); 4] = [
+    ("VC++ Runtimes", "Checking 2005–2022 redistributables"),
+    ("DirectX & Gaming", "Verifying D3DX, XInput, and XAudio DLLs"),
+    (".NET & WebView2", "Inspecting installed runtime frameworks"),
+    ("Core System DLLs", "Checking Windows system library presence"),
+];
+
+pub const APPS_SCAN_STAGES: [(&str, &str); 3] = [
+    ("Desktop Registry", "Reading Win32 uninstall entries"),
+    ("Store Packages", "Querying Microsoft Store & MSIX apps"),
+    ("Icons & Sizes", "Preparing app list and size estimates"),
+];
+
+pub const SCAN_HEADER_CLEAN: &str = "Scanning your PC…";
+pub const SCAN_HEADER_DISK: &str = "Mapping disk space…";
+pub const SCAN_HEADER_REPAIR: &str = "Scanning Windows health…";
+pub const SCAN_HEADER_APPS: &str = "Scanning installed apps…";
+pub const SCAN_HEADER_SFC: &str = "Verifying Windows files…";
 pub const REPAIR_SCANNING: &str =
     "Checking VC++ 2005–2022, DirectX, .NET 8/9, WebView2, and core Windows DLLs…";
 pub const SCANNING_FOLDER: &str = "Scanning folder executables for missing DLLs…";

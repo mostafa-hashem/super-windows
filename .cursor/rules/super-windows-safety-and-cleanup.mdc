@@ -1,0 +1,17 @@
+---
+description: Data safety, cleanup policy, confirmation, and trust rules for Super Windows
+globs: src/**
+alwaysApply: false
+---
+
+# Super Windows — Safety & Cleanup Policy
+
+- Confirm the vendor uninstall and leftover cleanup in **separate** confirmation steps. Never auto-delete leftovers after uninstall.
+- Keep leftover candidates and Smart Clean review items **opt-in**. Never pre-select destructive or ambiguous items without explicit user choice.
+- Default file deletion to the **Windows Recycle Bin**. Direct permanent deletion must remain an explicit user toggle with a clear warning in the confirmation step.
+- **Never follow junctions, symlinks, or any reparse point** (`FILE_ATTRIBUTE_REPARSE_POINT`) during scanning, sizing, or deletion.
+- Block deletion of protected Windows locations (`Windows`, `System32`, `Program Files`, `ProgramData`, `Users`, profile roots, `$Recycle.Bin`, `System Volume Information`, `Recovery`, `Boot`). Route protected Windows upgrade artifacts to Windows Disk Cleanup.
+- Back up every selected HKCU registry key to a `.reg` file before removal.
+- Respect other installed products and shared locations; report unavailable actions, locked files, admin-required items, and partial failures honestly after verification.
+- System Repair downloads must use official Microsoft sources with Authenticode signature verification; read-only checks (`sfc /verifyonly`) must require elevation clearly.
+- Exercise destructive integration tests (`cargo test -- --ignored`) with disposable synthetic fixtures only.

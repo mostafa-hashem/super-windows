@@ -101,6 +101,7 @@ unsafe extern "system" {
         parameter: Handle,
     ) -> Handle;
     fn ShowWindow(window: Handle, show: i32) -> i32;
+    fn IsIconic(window: Handle) -> i32;
     pub fn DestroyWindow(window: Handle) -> i32;
     fn GetMessageW(message: *mut Message, window: Handle, first: u32, last: u32) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
@@ -492,6 +493,10 @@ pub fn hovered_window() -> Handle {
         }
         WindowFromPoint(point)
     }
+}
+
+pub fn is_minimized(window: Handle) -> bool {
+    unsafe { IsIconic(window) != 0 }
 }
 
 pub fn client_size(window: Handle) -> (i32, i32) {

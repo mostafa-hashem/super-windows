@@ -1,0 +1,64 @@
+---
+description: Master index of all Super Windows agent rules — read this file first; it binds the full set
+alwaysApply: true
+---
+
+# Super Windows — Rules Index
+
+**Rule files** live in `.cursor/rules/`. Cross-cutting rules use **`alwaysApply: true`**. Architecture, safety, design, UX, and quality rules bind automatically via globs and whenever this index is loaded.
+
+**Mandatory full-set binding:** Opening or working in this repository binds **all** rows below immediately. Never wait for individual files to be `@`-mentioned — read and follow the entire set as a single engineering contract.
+
+| # | File | Scope |
+| --- | --- | --- |
+| 1 | **`rules.mdc`** (this file) | Master index — project overview, layer map, invariants, priority order, reply format |
+| 2 | **`git-commits.mdc`** | Commit messages — English imperative, focused scopes, zero AI co-author trailers |
+| 3 | **`english-comments-only.mdc`** | English comments, docs, and commits; all UI copy in `src/strings.rs` |
+| 4 | **`super-windows-architecture.mdc`** | Separation of Win32 interop, domain modules, localization, and native UI |
+| 5 | **`super-windows-safety-and-cleanup.mdc`** | Opt-in leftovers, confirmations, Recycle Bin default, reparse & path protection |
+| 6 | **`super-windows-mandatory-design.mdc`** | Super Mac–inspired obsidian-glass design, GDI+ visuals, orbs, orbital scan animations |
+| 7 | **`super-windows-interaction-ux.mdc`** | Non-blocking tabs, cancellable scans, keyboard navigation, dark ListBox stability, states |
+| 8 | **`super-windows-engineering-quality.mdc`** | Zero-crate discipline, RAII handles, `RefCell` safety, timer power budget, Windows verification |
+
+---
+
+## Project Overview
+
+- **Product:** **Super Windows** — native zero-dependency Rust utility for Windows 10 and 11 (x64).
+- **Modes:** **Apps** (uninstaller + opt-in leftover cleanup), **Smart Clean** (system, GPU, app, dev, project build, and duplicate archive cleanup), **Disk Analyzer** (parallel fixed-drive usage explorer), and **System Repair** (missing runtimes, DirectX, DLL checks, and official SFC verification).
+- **Core Invariants:**
+  1. **Zero third-party Rust crates:** Build exclusively with `std` and Windows system libraries (`user32`, `gdi32`, `gdiplus`, `msimg32`, `dwmapi`, `uxtheme`, `comctl32`, `comdlg32`, `shell32`, `advapi32`, `kernel32`).
+  2. **Safety-first destructive flows:** Vendor uninstall and leftover cleanup confirm separately; Recycle Bin is the default delete mode; scanning and cleanup never traverse junctions, symlinks, or reparse points; protected Windows paths are blocked.
+  3. **UI thread stays responsive:** All filesystem walks, Registry scans, uninstalls, repairs, and cleanups run off the UI thread. Tab switching stays available during scans.
+  4. **Localized UI & English code:** User-facing strings live exclusively in `src/strings.rs`; developer comments, docs, and commit messages are in English.
+  5. **Honest accessibility & power behavior:** High-Contrast mode uses Windows system colors; motion follows `SPI_GETCLIENTAREAANIMATION`; animation timers pause when minimized or idle.
+
+---
+
+## Project Layer Map
+
+| Layer | Path | Role |
+| --- | --- | --- |
+| Entry | `src/main.rs` | Windows subsystem gate and single call to `ui::run()` |
+| Win32 Interop | `src/win/` | `icons`, `process`, `registry`, `shell`, `storage` (including live telemetry) |
+| Domain Logic | `src/inventory.rs`, `src/cleaner.rs`, `src/cleanup.rs`, `src/analyzer.rs`, `src/repair.rs`, `src/app_icons.rs` | Catalog, cleanup policies, leftover detection, disk analysis, repair checks |
+| Localization | `src/strings.rs` | All user-facing labels, status messages, warnings, and scan stage text |
+| Native UI | `src/ui/` | `mod.rs` (state & message loop), `view.rs` (layout & drawing), `glass.rs` (theme, canvas, motion), `gdiplus.rs` (anti-aliased GDI+ shapes & orbital animations), `native.rs` (HWND wrappers & subclasses) |
+| Assets | `assets/` | App icon, PNG, RC resource script, and PowerShell logo generator |
+
+---
+
+## Priority When Rules Overlap
+
+1. **`super-windows-safety-and-cleanup.mdc`** wins for user data protection, reparse points, confirmations, Recycle Bin defaults, backups, and repair trust boundaries.
+2. **`super-windows-architecture.mdc`** and **`super-windows-engineering-quality.mdc`** win for module separation, `unsafe` invariants, zero third-party dependencies, RAII handle safety, and Windows verification.
+3. **`super-windows-mandatory-design.mdc`** and **`super-windows-interaction-ux.mdc`** win for obsidian-glass tokens, GDI+ animations, keyboard parity, High-Contrast, and reduced motion.
+4. **`english-comments-only.mdc`** and **`git-commits.mdc`** govern language and commit hygiene.
+
+---
+
+## Assistant Replies
+
+- **Prefix with user's name:** Start replies with `Mostafa, ` (in English) or `مصطفى، ` (in Arabic).
+- Keep replies concise while reporting meaningful changes, verified checks, unverified Windows targets, and any blockers.
+- In Arabic replies, place code, commands, JSON, and file paths in separate LTR blocks.

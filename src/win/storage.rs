@@ -52,6 +52,19 @@ struct TokenElevation {
     token_is_elevated: u32,
 }
 
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLogicalDrives() -> u32;
@@ -83,6 +96,12 @@ unsafe extern "system" {
     fn FindClose(handle: Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    fn GetSystemTimes(
+        idle_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
+    ) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -110,6 +129,97 @@ pub struct DriveInfo {
     pub label: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemTelemetry {
+    pub disk_used_ratio: f32,
+    pub disk_free_bytes: u64,
+    pub memory_load_percent: u8,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub cpu_load_percent: u8,
+}
+
+#[derive(Default)]
+pub struct TelemetrySampler {
+    prev_idle: u64,
+    prev_kernel: u64,
+    prev_user: u64,
+    initialized: bool,
+}
+
+impl TelemetrySampler {
+    pub fn sample(&mut self, drives: &[DriveInfo]) -> SystemTelemetry {
+        let primary_drive = drives
+            .iter()
+            .find(|d| d.letter.eq_ignore_ascii_case(&'C'))
+            .or_else(|| drives.first());
+        let (disk_used_ratio, disk_free_bytes) = primary_drive
+            .map(|d| (d.used_ratio(), d.free_bytes))
+            .unwrap_or((0.0, 0));
+
+        // MemoryStatusEx requires dw_length to match its exact size before calling Win32.
+        let mut mem: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        mem.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        let (memory_load_percent, memory_used_bytes, memory_total_bytes) =
+            if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+                let total = mem.ull_total_phys;
+                let used = total.saturating_sub(mem.ull_avail_phys);
+                let load = mem.dw_memory_load.min(100) as u8;
+                (load, used, total)
+            } else {
+                (0, 0, 0)
+            };
+
+        let mut idle_ft = FileTime { low: 0, high: 0 };
+        let mut kernel_ft = FileTime { low: 0, high: 0 };
+        let mut user_ft = FileTime { low: 0, high: 0 };
+        // All three output pointers reference initialized stack FileTime values.
+        let cpu_load_percent =
+            if unsafe { GetSystemTimes(&mut idle_ft, &mut kernel_ft, &mut user_ft) } != 0 {
+                let idle = filetime_to_u64(&idle_ft);
+                let kernel = filetime_to_u64(&kernel_ft);
+                let user = filetime_to_u64(&user_ft);
+                let pct = if self.initialized {
+                    let idle_delta = idle.saturating_sub(self.prev_idle);
+                    let kernel_delta = kernel.saturating_sub(self.prev_kernel);
+                    let user_delta = user.saturating_sub(self.prev_user);
+                    // On Windows, kernel time includes idle time.
+                    let total = kernel_delta.saturating_add(user_delta);
+                    if total == 0 {
+                        0
+                    } else {
+                        let busy = total.saturating_sub(idle_delta);
+                        ((busy as f64 / total as f64) * 100.0)
+                            .round()
+                            .clamp(0.0, 100.0) as u8
+                    }
+                } else {
+                    0
+                };
+                self.prev_idle = idle;
+                self.prev_kernel = kernel;
+                self.prev_user = user;
+                self.initialized = true;
+                pct
+            } else {
+                0
+            };
+
+        SystemTelemetry {
+            disk_used_ratio,
+            disk_free_bytes,
+            memory_load_percent,
+            memory_used_bytes,
+            memory_total_bytes,
+            cpu_load_percent,
+        }
+    }
+}
+
+fn filetime_to_u64(ft: &FileTime) -> u64 {
+    ((ft.high as u64) << 32) | ft.low as u64
 }
 
 impl DriveInfo {
@@ -550,5 +660,18 @@ mod tests {
         let drives = fixed_drives();
         assert!(!drives.is_empty());
         assert!(drives.iter().all(|drive| drive.total_bytes > 0));
+    }
+
+    #[test]
+    fn telemetry_sampler_reports_bounded_percentages() {
+        let drives = fixed_drives();
+        let mut sampler = TelemetrySampler::default();
+        let first = sampler.sample(&drives);
+        assert!(first.memory_load_percent <= 100);
+        assert_eq!(first.cpu_load_percent, 0);
+        assert!((0.0..=1.0).contains(&first.disk_used_ratio));
+        let second = sampler.sample(&drives);
+        assert!(second.memory_load_percent <= 100);
+        assert!(second.cpu_load_percent <= 100);
     }
 }

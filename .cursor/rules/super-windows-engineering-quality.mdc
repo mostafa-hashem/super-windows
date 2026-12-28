@@ -1,0 +1,34 @@
+---
+description: Engineering quality, zero-dependency policy, performance, and Windows build verification for Super Windows
+alwaysApply: true
+---
+
+# Super Windows — Engineering Quality & Verification
+
+## Zero dependencies & native craftsmanship
+
+- Keep `Cargo.toml` free of third-party crates. Prefer concise standard-library code and documented Windows system APIs.
+- Keep every `gdiplus::Session`, `Brush`, `Pen`, `Path`, `Graphics`, `Theme` GDI brush, `Fonts`, and Win32 handle strictly RAII-managed. Keep `gdiplus::Session` alive past `STATE` and `COLORS` teardown.
+- Guard `STATE` borrows carefully in `window_procedure`: read-only paint/geometry messages (`WM_PAINT`, `WM_DRAWITEM`, `WM_MINMAXINFO`) use `try_borrow()`; `WM_CTLCOLOR*` uses dedicated `COLORS`; async invalidation uses `RedrawWindow` without synchronous re-entrancy.
+- Do not let animation timers waste CPU: pause `FRAME_TIMER` immediately when the window is minimized (`IsIconic`), when `motion_enabled` is false, or when showing a static populated list with no active scan, reveal, mode switch, or hover.
+- Avoid `clippy::too_many_arguments` warnings by grouping drawing style parameters into small structs.
+- Never silently swallow unexpected I/O errors; propagate typed errors or show user-visible recovery text from `src/strings.rs`.
+
+## Verification commands (Windows MSVC host)
+
+Run all four checks before shipping or tagging a release:
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+
+Run ignored destructive integration tests only with disposable synthetic fixtures:
+
+```powershell
+cargo test -- --ignored
+```
+
+When editing from a non-Windows machine without Rust/MSVC installed, perform a static audit of Rust 2024 syntax, FFI signatures, struct layouts, `COLORREF`/`ARGB` conversions, brace balance, and borrow lifetimes — and explicitly note that Windows compilation/tests remain pending on the Windows machine.

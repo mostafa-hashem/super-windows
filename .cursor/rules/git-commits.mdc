@@ -1,0 +1,13 @@
+---
+description: Git commit message conventions for Super Windows
+alwaysApply: true
+---
+
+# Git Commits
+
+When creating commits for this repository:
+
+- **NEVER** add `Co-authored-by: Cursor <cursoragent@cursor.com>` or any AI/agent/tool co-author trailer (Cursor, Copilot, Claude, Gemini, Antigravity, etc.) to the commit message subject or body.
+- Write commit messages in **English** using clear imperative mood (e.g., `feat: add orbital scan animation and live telemetry`).
+- Keep commits concise, focused on **why**, and aligned with existing repository history.
+- Do not append tool or agent attribution lines unless the user explicitly asks for them.

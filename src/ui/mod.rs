@@ -1,3 +1,4 @@
+mod gdiplus;
 mod glass;
 mod native;
 mod view;
@@ -27,7 +28,7 @@ use crate::repair::{
 };
 use crate::strings as copy;
 use crate::win::process::{self, BlockingApp};
-use crate::win::storage::{self, DriveInfo};
+use crate::win::storage::{self, DriveInfo, SystemTelemetry, TelemetrySampler};
 use crate::win::{Handle, icons, shell, wide};
 
 use glass::{Color, InvalidateRect, Motion, Theme, apply_dc_colors};
@@ -240,6 +241,11 @@ struct State {
     repair_scanned: bool,
     repair_scanned_count: usize,
 
+    // Live system telemetry (Disk / Memory / CPU)
+    telemetry_sampler: TelemetrySampler,
+    telemetry: SystemTelemetry,
+    telemetry_tick: u8,
+
     pending: Option<Pending>,
 }
 
@@ -256,6 +262,78 @@ impl State {
             || self.disk_scan_worker.is_some()
             || self.repair_busy()
             || self.action_worker.is_some()
+    }
+
+    fn is_active_mode_scanning(&self) -> bool {
+        match self.mode {
+            Mode::Apps => self.catalog_worker.is_some(),
+            Mode::SmartClean => self.smart_scan_worker.is_some(),
+            Mode::DiskAnalyzer => self.disk_scan_worker.is_some(),
+            Mode::SystemRepair => self.repair_busy(),
+        }
+    }
+
+    fn active_has_rows(&self) -> bool {
+        match self.mode {
+            Mode::Apps => {
+                if let Some(review) = &self.review {
+                    !review.candidates.is_empty()
+                } else {
+                    !self.preview_items.is_empty()
+                }
+            }
+            Mode::SmartClean => !self.clean_visible.is_empty(),
+            Mode::DiskAnalyzer => !self.analyzer_rows().is_empty(),
+            Mode::SystemRepair => !self.repair_visible.is_empty(),
+        }
+    }
+
+    fn should_show_hero_cta(&self) -> bool {
+        if self.pending.is_some()
+            || self.review.is_some()
+            || self.is_active_mode_scanning()
+            || self.active_has_rows()
+        {
+            return false;
+        }
+        match self.mode {
+            Mode::Apps => false,
+            Mode::SmartClean => !self.clean_scanned,
+            Mode::DiskAnalyzer => self.snapshot.is_none(),
+            Mode::SystemRepair => !self.repair_scanned,
+        }
+    }
+
+    fn is_idle_orb_visible(&self) -> bool {
+        !self.is_active_mode_scanning() && !self.active_has_rows()
+    }
+
+    fn sync_hero_cta(&self) {
+        let show = self.should_show_hero_cta();
+        if show {
+            self.controls.hero_scan.text(match self.mode {
+                Mode::DiskAnalyzer => copy::HERO_BTN_MAP,
+                _ => copy::HERO_BTN_SCAN,
+            });
+        }
+        self.controls.hero_scan.show(show);
+        self.controls.hero_scan.enable(show && self.action_worker.is_none() && self.pending.is_none());
+    }
+
+    fn apply_scan_stage_visibility(&self, scanning: bool) {
+        if scanning {
+            self.controls.review_label.show(false);
+            self.controls.review_help.show(false);
+            self.controls.empty_title.show(false);
+            self.controls.empty_help.show(false);
+            self.controls.hero_scan.show(false);
+            self.controls.leftovers.show(false);
+            self.controls.clean_list.show(false);
+            self.controls.disk_list.show(false);
+            self.controls.repair_list.show(false);
+        } else {
+            self.controls.review_label.show(true);
+        }
     }
 
     fn active_status(&self) -> &str {
@@ -297,12 +375,20 @@ impl State {
             elevated: self.elevated,
             hovered: self.hovered,
             previous_hovered: self.previous_hovered,
+            telemetry: self.telemetry,
+            scanning_active_mode: self.is_active_mode_scanning(),
+            show_hero_cta: self.should_show_hero_cta(),
+            sfc_running: self.mode == Mode::SystemRepair && self.sfc_verify_worker.is_some(),
         }
     }
 
     fn layout(&self) {
-        self.controls
-            .layout(self.appearance().layout, self.mode, self.review.is_some());
+        self.controls.layout(
+            self.appearance().layout,
+            self.mode,
+            self.review.is_some(),
+            self.should_show_hero_cta(),
+        );
         redraw_all(self.window);
     }
 
@@ -312,16 +398,42 @@ impl State {
 
     fn set_motion(&mut self) {
         self.motion.work(self.has_any_background_work());
-        if self.motion.active() && self.theme.motion_enabled {
+        self.motion.set_scan(self.is_active_mode_scanning());
+        let needs_frames = self.theme.motion_enabled
+            && !is_minimized(self.window)
+            && (self.motion.active()
+                || self.is_active_mode_scanning()
+                || self.is_idle_orb_visible());
+        if needs_frames {
             unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
+        } else {
+            unsafe { KillTimer(self.window, FRAME_TIMER) };
         }
         self.redraw();
     }
 
     fn frame(&self) {
+        if !self.theme.motion_enabled || is_minimized(self.window) {
+            unsafe { KillTimer(self.window, FRAME_TIMER) };
+            return;
+        }
         let layout = self.appearance().layout;
+        let scanning = self.is_active_mode_scanning();
+        let idle_orb = self.is_idle_orb_visible();
+        let show_cta = self.should_show_hero_cta();
+        let mode_switching = self.motion.recent_mode_switch();
         unsafe {
-            if self.motion.recent_reveal() {
+            if mode_switching {
+                InvalidateRect(self.window, &layout.header, 0);
+                for ctrl in self.controls.mode_tabs {
+                    InvalidateRect(ctrl.0, std::ptr::null(), 0);
+                }
+                InvalidateRect(self.controls.admin.0, std::ptr::null(), 0);
+                InvalidateRect(self.controls.settings.0, std::ptr::null(), 0);
+                InvalidateRect(self.window, &layout.hero, 0);
+                InvalidateRect(self.window, &layout.review, 0);
+            }
+            if self.motion.recent_reveal() || mode_switching {
                 InvalidateRect(self.window, &layout.hero, 0);
                 for control in [
                     self.controls.app_name,
@@ -347,6 +459,16 @@ impl State {
                     InvalidateRect(control.0, std::ptr::null(), 0);
                 }
             }
+            if scanning || idle_orb {
+                InvalidateRect(self.window, &layout.review, 0);
+                if show_cta {
+                    InvalidateRect(self.controls.hero_scan.0, std::ptr::null(), 0);
+                }
+                if idle_orb {
+                    InvalidateRect(self.controls.empty_title.0, std::ptr::null(), 0);
+                    InvalidateRect(self.controls.empty_help.0, std::ptr::null(), 0);
+                }
+            }
             if self.has_any_background_work() {
                 InvalidateRect(self.window, &layout.footer, 0);
             }
@@ -354,7 +476,7 @@ impl State {
                 self.controls
                     .invalidate_buttons(self.previous_hovered, self.hovered);
             }
-            if !self.motion.active() || !self.theme.motion_enabled {
+            if !self.motion.active() && !scanning && !idle_orb {
                 KillTimer(self.window, FRAME_TIMER);
             }
         }
@@ -482,7 +604,10 @@ impl State {
         {
             return;
         }
+        let old_index = self.mode.index();
         self.mode = new_mode;
+        self.motion.switch_mode(old_index, new_mode.index());
+        self.motion.reveal();
         self.controls.show_mode(new_mode);
         for ctrl in self.controls.mode_tabs {
             unsafe { InvalidateRect(ctrl.0, std::ptr::null(), 0) };
@@ -517,6 +642,7 @@ impl State {
         }
         self.details();
         self.actions();
+        self.set_motion();
         self.layout();
     }
 
@@ -585,6 +711,9 @@ impl State {
             Ok(_) => {
                 self.catalog_worker = Some(receiver);
                 self.set_mode_status(Mode::Apps, copy::LOADING);
+                if self.mode == Mode::Apps {
+                    self.render_panel();
+                }
                 self.actions();
                 self.set_motion();
             }
@@ -606,6 +735,9 @@ impl State {
                 Err(TryRecvError::Disconnected) => {
                     self.catalog_worker = None;
                     self.set_mode_status(Mode::Apps, copy::WORKER_STOPPED);
+                    if self.mode == Mode::Apps {
+                        self.render_panel();
+                    }
                     self.set_motion();
                     self.actions();
                 }
@@ -685,6 +817,7 @@ impl State {
                 Err(TryRecvError::Disconnected) => {
                     self.folder_scan_worker = None;
                     self.set_mode_status(Mode::SystemRepair, copy::WORKER_STOPPED);
+                    self.render_repair_panel();
                     self.set_motion();
                     self.actions();
                 }
@@ -899,6 +1032,9 @@ impl State {
                 copy::INVENTORY_PARTIAL
             },
         );
+        if self.mode == Mode::Apps {
+            self.render_panel();
+        }
     }
 
     fn resolve_sizes(&mut self) {
@@ -1194,6 +1330,7 @@ impl State {
         }
         if let Some(review) = &self.review {
             let count = review.candidates.len();
+            self.apply_scan_stage_visibility(false);
             self.controls.review_label.text(copy::REVIEW);
             self.controls.clean.show(true);
             self.controls.done.show(true);
@@ -1205,11 +1342,20 @@ impl State {
             self.controls.empty_help.show(!has_rows);
             self.controls.empty_title.text(copy::REVIEW_EMPTY_TITLE);
             self.controls.empty_help.text(copy::NO_LEFTOVERS);
+            self.sync_hero_cta();
             self.update_cleanup_selection();
             self.layout();
             return;
         }
+        if self.catalog_worker.is_some() && self.preview_items.is_empty() {
+            self.controls.clean.show(false);
+            self.controls.done.show(false);
+            self.apply_scan_stage_visibility(true);
+            self.redraw();
+            return;
+        }
         let count = self.preview_items.len();
+        self.apply_scan_stage_visibility(false);
         self.controls.review_label.text(copy::PREVIEW_TITLE);
         self.controls.clean.show(false);
         self.controls.done.show(false);
@@ -1236,7 +1382,8 @@ impl State {
             self.controls.empty_title.text(title);
             self.controls.empty_help.text(help);
         }
-        self.redraw();
+        self.sync_hero_cta();
+        self.layout();
     }
 
     fn toggle_leftover(&mut self, index: Option<usize>) {
@@ -1554,6 +1701,13 @@ impl State {
         if self.mode != Mode::SmartClean {
             return;
         }
+        if self.smart_scan_worker.is_some() {
+            self.apply_scan_stage_visibility(true);
+            self.update_clean_buttons();
+            self.redraw();
+            return;
+        }
+        self.apply_scan_stage_visibility(false);
         self.clean_visible.clear();
         for (idx, item) in self.clean_items.iter().enumerate() {
             if self
@@ -1572,18 +1726,16 @@ impl State {
         self.controls.empty_help.show(!has_rows);
         self.controls.review_label.text(copy::CLEAN_ITEMS_TITLE);
         self.controls.review_help.text(copy::CLEAN_ITEMS_HELP);
-        if !self.clean_scanned && self.smart_scan_worker.is_some() {
-            self.controls.empty_title.text(copy::CLEAN_SCANNING_TITLE);
-            self.controls.empty_help.text(copy::SCANNING_PC);
-        } else if !self.clean_scanned {
+        if !self.clean_scanned {
             self.controls.empty_title.text(copy::CLEAN_EMPTY_TITLE);
             self.controls.empty_help.text(copy::CLEAN_EMPTY_HELP);
         } else if !has_rows {
             self.controls.empty_title.text(copy::CLEAN_NONE_TITLE);
             self.controls.empty_help.text(copy::CLEAN_NONE_HELP);
         }
+        self.sync_hero_cta();
         self.update_clean_buttons();
-        self.redraw();
+        self.layout();
     }
 
     fn toggle_clean_item(&mut self, index: Option<usize>) {
@@ -1918,6 +2070,23 @@ impl State {
         if self.mode != Mode::DiskAnalyzer {
             return;
         }
+        self.controls
+            .disk_scan
+            .text(if self.disk_scan_worker.is_some() {
+                copy::CANCEL_SCAN
+            } else {
+                copy::SCAN_DRIVE
+            });
+        if self.disk_scan_worker.is_some() {
+            self.apply_scan_stage_visibility(true);
+            unsafe {
+                InvalidateRect(self.controls.disk_folders.0, std::ptr::null(), 0);
+                InvalidateRect(self.controls.disk_files.0, std::ptr::null(), 0);
+            }
+            self.redraw();
+            return;
+        }
+        self.apply_scan_stage_visibility(false);
         let count = self.analyzer_rows().len();
         populate_owner_listbox(self.controls.disk_list, count);
         let has_rows = count > 0;
@@ -1927,27 +2096,16 @@ impl State {
         self.controls.empty_help.show(!has_rows);
         self.controls.review_label.text(copy::ANALYZER_TITLE);
         self.controls.review_help.text(copy::ANALYZER_HELP);
-        self.controls
-            .disk_scan
-            .text(if self.disk_scan_worker.is_some() {
-                copy::CANCEL_SCAN
-            } else {
-                copy::SCAN_DRIVE
-            });
-        if !has_rows && self.snapshot.is_none() && self.disk_scan_worker.is_some() {
-            self.controls
-                .empty_title
-                .text(copy::ANALYZER_SCANNING_TITLE);
-            self.controls.empty_help.text(copy::SCANNING_DISK);
-        } else if !has_rows {
+        if !has_rows {
             self.controls.empty_title.text(copy::ANALYZER_EMPTY_TITLE);
             self.controls.empty_help.text(copy::ANALYZER_EMPTY_HELP);
         }
+        self.sync_hero_cta();
         unsafe {
             InvalidateRect(self.controls.disk_folders.0, std::ptr::null(), 0);
             InvalidateRect(self.controls.disk_files.0, std::ptr::null(), 0);
         }
-        self.redraw();
+        self.layout();
     }
 
     fn set_analyzer_view(&mut self, files: bool) {
@@ -2199,6 +2357,15 @@ impl State {
         if self.mode != Mode::SystemRepair {
             return;
         }
+        if self.repair_busy() {
+            self.apply_scan_stage_visibility(true);
+            self.controls
+                .repair_run
+                .text(&copy::repair_button(self.repair_checked.len()));
+            self.redraw();
+            return;
+        }
+        self.apply_scan_stage_visibility(false);
         self.repair_visible.clear();
         for (idx, item) in self.repair_items.iter().enumerate() {
             if self
@@ -2216,23 +2383,18 @@ impl State {
         self.controls.empty_help.show(!has_rows);
         self.controls.review_label.text(copy::REPAIR_ITEMS_TITLE);
         self.controls.review_help.text(copy::REPAIR_ITEMS_HELP);
-        if !self.repair_scanned && self.repair_scan_worker.is_some() {
-            self.controls.empty_title.text(copy::REPAIR_SCANNING_TITLE);
-            self.controls.empty_help.text(copy::REPAIR_SCANNING);
-        } else if self.sfc_verify_worker.is_some() && !has_rows {
-            self.controls.empty_title.text(copy::SFC_SCANNING_TITLE);
-            self.controls.empty_help.text(copy::SFC_SCANNING_HELP);
-        } else if self.repair_scanned && !has_rows && self.repair_selected_category.is_none() {
+        if self.repair_scanned && !has_rows && self.repair_selected_category.is_none() {
             self.controls.empty_title.text(copy::REPAIR_HEALTHY_TITLE);
             self.controls.empty_help.text(copy::REPAIR_HEALTHY_HELP);
         } else if !has_rows {
             self.controls.empty_title.text(copy::REPAIR_EMPTY_TITLE);
             self.controls.empty_help.text(copy::REPAIR_EMPTY_HELP);
         }
+        self.sync_hero_cta();
         self.controls
             .repair_run
             .text(&copy::repair_button(self.repair_checked.len()));
-        self.redraw();
+        self.layout();
     }
 
     fn toggle_repair_item(&mut self, index: Option<usize>) {
@@ -2342,6 +2504,7 @@ impl State {
             Ok(_) => {
                 self.folder_scan_worker = Some((cancel, rx));
                 self.set_mode_status(Mode::SystemRepair, copy::SCANNING_FOLDER);
+                self.render_repair_panel();
                 self.set_motion();
                 self.actions();
             }
@@ -2362,10 +2525,10 @@ impl State {
                 if !report.repair_items.is_empty() {
                     self.repair_selected_category = None;
                     self.populate_repair_categories();
-                    self.render_repair_panel();
-                    self.details();
-                    self.actions();
                 }
+                self.render_repair_panel();
+                self.details();
+                self.actions();
                 self.set_mode_status(
                     Mode::SystemRepair,
                     &format!(
@@ -2381,7 +2544,10 @@ impl State {
                     &copy::folder_scan_message(&report, added),
                 );
             }
-            Err(error) => self.show_error(&error),
+            Err(error) => {
+                self.render_repair_panel();
+                self.show_error(&error);
+            }
         }
     }
 
@@ -2874,6 +3040,7 @@ impl State {
 
     fn ask(&mut self, pending: Pending) {
         self.pending = Some(pending);
+        self.sync_hero_cta();
         self.details();
         self.actions();
         self.motion.reveal();
@@ -2885,6 +3052,7 @@ impl State {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        self.sync_hero_cta();
         self.details();
         self.actions();
         self.motion.reveal();
@@ -2984,18 +3152,7 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
             let state = guard.as_ref()?;
             match msg {
                 PAINT => {
-                    let has_rows = match state.mode {
-                        Mode::Apps => {
-                            if let Some(review) = &state.review {
-                                !review.candidates.is_empty()
-                            } else {
-                                !state.preview_items.is_empty()
-                            }
-                        }
-                        Mode::SmartClean => !state.clean_visible.is_empty(),
-                        Mode::DiskAnalyzer => !state.analyzer_rows().is_empty(),
-                        Mode::SystemRepair => !state.repair_visible.is_empty(),
-                    };
+                    let has_rows = state.active_has_rows();
                     state.appearance().paint(
                         window,
                         &state.motion,
@@ -3064,13 +3221,26 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
         };
         let state = state.as_mut()?;
         match msg {
-            SIZE => state.layout(),
+            SIZE => {
+                state.layout();
+                state.set_motion();
+            }
             SETTINGS_CHANGED => state.theme_changed(),
             TIMER if w == WORK_TIMER => {
                 state.poll_all();
                 state.poll_icons();
                 state.poll_sizes();
                 state.poll_preview();
+                state.telemetry_tick = state.telemetry_tick.wrapping_add(1);
+                if state.telemetry_tick >= 18 {
+                    state.telemetry_tick = 0;
+                    state.telemetry = state.telemetry_sampler.sample(&state.drives);
+                    let layout = state.appearance().layout;
+                    unsafe { InvalidateRect(state.window, &layout.footer, 0) };
+                    if state.should_show_hero_cta() {
+                        unsafe { InvalidateRect(state.window, &layout.review, 0) };
+                    }
+                }
             }
             TIMER if w == FRAME_TIMER => state.frame(),
             TIMER if w == HOVER_TIMER => state.hover(),
@@ -3079,6 +3249,17 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
                 (MODE_CLEAN_ID, BUTTON_CLICKED) => state.switch_mode(Mode::SmartClean),
                 (MODE_ANALYZER_ID, BUTTON_CLICKED) => state.switch_mode(Mode::DiskAnalyzer),
                 (MODE_REPAIR_ID, BUTTON_CLICKED) => state.switch_mode(Mode::SystemRepair),
+                (HERO_SCAN_ID, BUTTON_CLICKED) => match state.mode {
+                    Mode::SmartClean => state.start_smart_scan(),
+                    Mode::DiskAnalyzer => {
+                        if state.drives.is_empty() {
+                            state.refresh_drives();
+                        }
+                        state.start_disk_scan_selected();
+                    }
+                    Mode::SystemRepair => state.start_repair_scan(),
+                    Mode::Apps => state.start_catalog_scan(),
+                },
                 (ADMIN_ID, BUTTON_CLICKED) => state.restart_as_admin(),
                 (SEARCH_ID, EDIT_CHANGED) => {
                     state.populate_apps();
@@ -3176,6 +3357,7 @@ pub fn run() {
 }
 
 fn open() -> io::Result<()> {
+    let _gdiplus = gdiplus::Session::start();
     enable_dark_mode_app();
     let (window, dpi) = create_window(copy::TITLE, "SuperWindowsMainWindow", window_procedure)?;
     let fonts = Fonts::new(dpi);
@@ -3204,6 +3386,9 @@ fn open() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let (tool_error_tx, tool_error_rx) = mpsc::channel();
+    let initial_drives = storage::fixed_drives();
+    let mut telemetry_sampler = TelemetrySampler::default();
+    let initial_telemetry = telemetry_sampler.sample(&initial_drives);
     let state = State {
         window,
         dpi,
@@ -3250,7 +3435,7 @@ fn open() -> io::Result<()> {
         clean_visible: Vec::new(),
         clean_scanned: false,
         clean_mode: DeleteMode::RecycleBin,
-        drives: Vec::new(),
+        drives: initial_drives,
         selected_drive: 0,
         snapshot: None,
         showing_files: false,
@@ -3261,6 +3446,9 @@ fn open() -> io::Result<()> {
         repair_visible: Vec::new(),
         repair_scanned: false,
         repair_scanned_count: 0,
+        telemetry_sampler,
+        telemetry: initial_telemetry,
+        telemetry_tick: 0,
         pending: None,
     };
     STATE.with(|storage| {

@@ -1,0 +1,11 @@
+---
+description: Enforce English-only developer comments and centralized UI strings in src/strings.rs
+alwaysApply: true
+---
+
+# English-Only Developer Comments & Centralized Copy
+
+- Write all source comments, docstrings, safety invariant notes, and developer docs in **English**.
+- Explain non-obvious intent, Win32/GDI+ ownership, and filesystem safety assumptions — do not narrate obvious syntax.
+- Keep all user-facing UI text, titles, tooltips, status lines, confirmation prompts, and scan stage labels in `src/strings.rs`.
+- Follow [Git commits](git-commits.mdc) for commit message language.

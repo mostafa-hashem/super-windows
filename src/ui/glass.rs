@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
+use super::gdiplus::{self, Graphics};
 use crate::win::{Handle, wide};
 
 pub type Color = u32;
@@ -72,30 +73,42 @@ impl Theme {
                 fallback
             }
         };
-        let rail = color(5, rgb(17, 27, 47));
-        let field = color(5, rgb(12, 20, 37));
-        let surface = color(5, rgb(19, 30, 51));
+        let rail = color(5, rgb(20, 18, 33));
+        let field = color(5, rgb(15, 14, 27));
+        let surface = color(5, rgb(22, 20, 38));
         Self {
-            background: color(5, rgb(9, 15, 29)),
-            glow: color(5, rgb(39, 43, 93)),
+            background: color(5, rgb(11, 10, 20)),
+            glow: color(5, rgb(64, 34, 118)),
             rail,
             surface,
-            raised: color(15, rgb(35, 49, 77)),
+            raised: color(15, rgb(36, 32, 60)),
             field,
-            border: color(8, rgb(58, 78, 108)),
-            text: color(8, rgb(238, 244, 255)),
-            muted: color(8, rgb(171, 189, 218)),
-            accent: color(13, rgb(136, 231, 242)),
-            ink: color(14, rgb(10, 27, 44)),
-            danger: color(13, rgb(255, 185, 190)),
-            success: color(13, rgb(74, 214, 165)),
-            warning: color(13, rgb(245, 190, 92)),
-            info: color(13, rgb(112, 186, 255)),
+            border: color(8, rgb(68, 64, 102)),
+            text: color(8, rgb(244, 246, 255)),
+            muted: color(8, rgb(164, 168, 198)),
+            accent: color(13, rgb(168, 85, 247)),
+            ink: color(14, rgb(255, 255, 255)),
+            danger: color(13, rgb(248, 113, 133)),
+            success: color(13, rgb(38, 212, 152)),
+            warning: color(13, rgb(251, 176, 64)),
+            info: color(13, rgb(56, 189, 248)),
             contrast: high_contrast,
             motion_enabled: animation_enabled && !high_contrast,
             field_brush: unsafe { CreateSolidBrush(field) },
             rail_brush: unsafe { CreateSolidBrush(rail) },
             surface_brush: unsafe { CreateSolidBrush(surface) },
+        }
+    }
+
+    pub fn mode_accents(&self, mode_index: usize) -> (Color, Color) {
+        if self.contrast {
+            return (self.accent, self.accent);
+        }
+        match mode_index {
+            0 => (rgb(92, 112, 250), rgb(146, 98, 255)),
+            1 => (rgb(174, 88, 252), rgb(236, 78, 174)),
+            2 => (rgb(38, 212, 236), rgb(192, 116, 252)),
+            _ => (rgb(56, 189, 248), rgb(38, 212, 152)),
         }
     }
 
@@ -328,6 +341,10 @@ impl Canvas {
     }
 
     pub fn round(self, bounds: Rect, radius: i32, color: Color) {
+        if let Some(g) = Graphics::from_hdc(self.0) {
+            g.fill_round_rect(bounds, radius.max(0) as f32, gdiplus::argb(255, color));
+            return;
+        }
         unsafe {
             let region = region(bounds, radius);
             let brush = CreateSolidBrush(color);
@@ -338,6 +355,17 @@ impl Canvas {
     }
 
     pub fn glass(self, bounds: Rect, radius: i32, rim: Color, from: Color, to: Color) {
+        if let Some(g) = Graphics::from_hdc(self.0) {
+            g.glass_card(
+                bounds,
+                radius.max(0) as f32,
+                gdiplus::argb(255, from),
+                gdiplus::argb(255, to),
+                gdiplus::argb(220, rim),
+                28,
+            );
+            return;
+        }
         self.round(bounds, radius, rim);
         let surface = bounds.inset(1);
         unsafe {
@@ -449,6 +477,43 @@ impl Canvas {
 
     pub fn checkbox(self, area: Rect, checked: bool, theme: &Theme) {
         let radius = (area.width() / 4).clamp(3, 6);
+        if !theme.contrast
+            && let Some(g) = Graphics::from_hdc(self.0)
+        {
+            if checked {
+                g.draw_glow_pill(
+                    area,
+                    radius as f32,
+                    gdiplus::GlowStyle {
+                        start: theme.accent,
+                        end: mix(theme.accent, theme.info, 0.35),
+                        glow_strength: 0.45,
+                        rim: gdiplus::white_argb(120),
+                    },
+                );
+                let w = area.width() as f32;
+                let h = area.height() as f32;
+                let x1 = area.left as f32 + w * 0.24;
+                let y1 = area.top as f32 + h * 0.52;
+                let x2 = area.left as f32 + w * 0.43;
+                let y2 = area.top as f32 + h * 0.72;
+                let x3 = area.left as f32 + w * 0.77;
+                let y3 = area.top as f32 + h * 0.30;
+                let pen_w = (w * 0.14).clamp(1.8, 2.8);
+                g.draw_line(x1, y1, x2, y2, gdiplus::argb(255, theme.ink), pen_w);
+                g.draw_line(x2, y2, x3, y3, gdiplus::argb(255, theme.ink), pen_w);
+            } else {
+                g.glass_card(
+                    area,
+                    radius as f32,
+                    gdiplus::argb(240, theme.field),
+                    gdiplus::argb(240, mix(theme.field, theme.raised, 0.35)),
+                    gdiplus::argb(200, theme.border),
+                    18,
+                );
+            }
+            return;
+        }
         if checked {
             self.glass(area, radius, theme.accent, theme.accent, theme.accent);
             let w = area.width();
@@ -490,19 +555,49 @@ unsafe fn region(bounds: Rect, radius: i32) -> Handle {
     }
 }
 
-#[derive(Default)]
 pub struct Motion {
+    started: Instant,
     reveal: Option<Instant>,
     work: Option<Instant>,
     hover: Option<Instant>,
+    mode_switch: Option<(usize, usize, Instant)>,
+    scan_start: Option<Instant>,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            reveal: None,
+            work: None,
+            hover: None,
+            mode_switch: None,
+            scan_start: None,
+        }
+    }
 }
 
 impl Motion {
     const REVEAL: Duration = Duration::from_millis(280);
-    const HOVER: Duration = Duration::from_millis(150);
+    const HOVER: Duration = Duration::from_millis(160);
+    const MODE_SWITCH: Duration = Duration::from_millis(320);
 
     pub fn reveal(&mut self) {
         self.reveal = Some(Instant::now());
+    }
+
+    pub fn switch_mode(&mut self, from: usize, to: usize) {
+        if from != to {
+            self.mode_switch = Some((from, to, Instant::now()));
+        }
+    }
+
+    pub fn set_scan(&mut self, scanning: bool) {
+        if scanning {
+            self.scan_start.get_or_insert_with(Instant::now);
+        } else {
+            self.scan_start = None;
+        }
     }
 
     pub fn work(&mut self, busy: bool) {
@@ -514,7 +609,11 @@ impl Motion {
     }
 
     pub fn active(&self) -> bool {
-        self.work.is_some() || self.recent_reveal() || self.recent_hover()
+        self.work.is_some()
+            || self.scan_start.is_some()
+            || self.recent_reveal()
+            || self.recent_hover()
+            || self.recent_mode_switch()
     }
 
     pub fn recent_reveal(&self) -> bool {
@@ -527,8 +626,39 @@ impl Motion {
             .is_some_and(|start| start.elapsed() < Self::HOVER + Duration::from_millis(32))
     }
 
+    pub fn recent_mode_switch(&self) -> bool {
+        self.mode_switch
+            .is_some_and(|(_, _, start)| start.elapsed() < Self::MODE_SWITCH + Duration::from_millis(32))
+    }
+
     pub fn hover(&mut self) {
         self.hover = Some(Instant::now());
+    }
+
+    pub fn elapsed_secs(&self, enabled: bool) -> f32 {
+        if enabled {
+            self.started.elapsed().as_secs_f32()
+        } else {
+            0.0
+        }
+    }
+
+    pub fn scan_elapsed(&self, enabled: bool) -> Option<f32> {
+        self.scan_start
+            .map(|start| if enabled { start.elapsed().as_secs_f32() } else { 0.0 })
+    }
+
+    /// Returns `(from_mode_index, to_mode_index, eased_progress)` for smooth crossfades.
+    pub fn mode_transition(&self, enabled: bool, current: usize) -> (usize, usize, f32) {
+        let Some((from, to, start)) = self.mode_switch else {
+            return (current, current, 1.0);
+        };
+        if !enabled {
+            return (to, to, 1.0);
+        }
+        let raw = (start.elapsed().as_secs_f32() / Self::MODE_SWITCH.as_secs_f32()).min(1.0);
+        let eased = 1.0 - (1.0 - raw).powi(3);
+        (from, to, eased)
     }
 
     pub fn hover_progress(&self, enabled: bool) -> f32 {
@@ -554,7 +684,7 @@ impl Motion {
     pub fn progress(&self, enabled: bool) -> Option<f32> {
         self.work.map(|start| {
             if enabled {
-                let t = (start.elapsed().as_secs_f32() / 2.4).fract();
+                let t = (start.elapsed().as_secs_f32() / 2.2).fract();
                 (1.0 - (std::f32::consts::TAU * t).cos()) * 0.5
             } else {
                 0.0

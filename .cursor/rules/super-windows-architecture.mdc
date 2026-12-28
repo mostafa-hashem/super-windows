@@ -1,0 +1,21 @@
+---
+description: Module boundaries and FFI safety rules for Super Windows
+globs: src/**
+alwaysApply: false
+---
+
+# Super Windows — Architecture & Boundaries
+
+## Layer separation
+
+- Keep `src/main.rs` minimal: platform check, module declarations, and `ui::run()`.
+- Keep Win32 API bindings, handle wrappers, and OS queries inside `src/win/`. Never leak raw `unsafe extern "system"` filesystem, registry, or process calls into domain logic or `ui/mod.rs`.
+- Keep inventory, cleanup policy, leftover detection, disk analysis, and system repair logic inside their domain modules (`inventory.rs`, `cleaner.rs`, `cleanup.rs`, `analyzer.rs`, `repair.rs`). Domain modules must never depend on `ui`.
+- Keep GDI+ graphics primitives in `src/ui/gdiplus.rs`, theme/motion/canvas helpers in `src/ui/glass.rs`, HWND wrappers/subclasses in `src/ui/native.rs`, layout & rendering in `src/ui/view.rs`, and orchestration/state in `src/ui/mod.rs`.
+
+## FFI and `unsafe` boundaries
+
+- Minimize `unsafe` blocks and document every safety invariant in English: pointer validity, initialization, NUL-termination, struct `dw_length` / `cb_size`, calling convention, ownership, and teardown order.
+- Wrap every owned Win32, GDI, or GDI+ handle in an RAII struct (`Drop`) so error paths and early returns cannot leak handles.
+- Match Rust 2024 rules: use `unsafe extern "system"`, wrap every `unsafe` call inside `unsafe fn` in an explicit `unsafe {}` block, and use `#[repr(C)]` for all ABI structs.
+- Never allow panics to cross Win32 window procedure or subclass callback boundaries.
