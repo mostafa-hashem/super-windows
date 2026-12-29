@@ -1397,6 +1397,28 @@ impl Graphics {
         }
     }
 
+    /// Minimal globe icon for the external portfolio link.
+    pub fn draw_globe_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.22).clamp(1.2, 1.7);
+        self.stroke_circle(cx, cy, r * 0.88, color, stroke);
+        self.draw_line(cx - r * 0.86, cy, cx + r * 0.86, cy, color, stroke * 0.85);
+        self.draw_ellipse_stroke(cx, cy, r * 0.44, r * 0.88, color, stroke * 0.85);
+    }
+
+    /// Minimal git-branch icon for the open-source repository link.
+    pub fn draw_git_branch_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.23).clamp(1.2, 1.7);
+        let nr = (r * 0.24).max(1.2);
+        let lx = cx - r * 0.42;
+        let rx = cx + r * 0.46;
+        self.fill_circle(lx, cy - r * 0.56, nr, color);
+        self.fill_circle(lx, cy + r * 0.56, nr, color);
+        self.fill_circle(rx, cy - r * 0.24, nr, color);
+        self.draw_line(lx, cy - r * 0.56, lx, cy + r * 0.56, color, stroke);
+        self.draw_line(rx, cy - r * 0.24, rx, cy + r * 0.14, color, stroke);
+        self.draw_line(rx, cy + r * 0.14, lx, cy + r * 0.44, color, stroke);
+    }
+
     /// Crisp vector folder icon for Disk Analyzer directory rows.
     pub fn draw_folder_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
         let stroke = (r * 0.22).clamp(1.2, 1.7);

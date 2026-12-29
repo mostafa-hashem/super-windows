@@ -856,6 +856,8 @@ impl State {
             HitId::Nav(mode) => self.switch_mode(mode),
             HitId::Admin => self.restart_as_admin(),
             HitId::Settings => self.settings(),
+            HitId::Portfolio => self.open_url(copy::URL_PORTFOLIO),
+            HitId::GitHub => self.open_url(copy::URL_GITHUB),
             HitId::HeroScan => match self.mode {
                 Mode::SmartClean => self.start_smart_scan(),
                 Mode::DiskAnalyzer => self.start_disk_scan_selected(),
@@ -2524,6 +2526,10 @@ impl State {
 
     fn settings(&self) {
         self.spawn_tool(shell::open_settings);
+    }
+
+    fn open_url(&self, url: &'static str) {
+        self.spawn_tool(move || shell::open_url(url));
     }
 
     fn show_error(&mut self, error: &io::Error) {

@@ -90,6 +90,8 @@ pub enum HitId {
     Nav(Mode),
     Admin,
     Settings,
+    Portfolio,
+    GitHub,
     HeroScan,
     CancelScan,
     Rescan,
@@ -132,6 +134,8 @@ impl HitId {
             Self::Nav(m) => 10 + m.index() as u64,
             Self::Admin => 20,
             Self::Settings => 21,
+            Self::Portfolio => 28,
+            Self::GitHub => 29,
             Self::HeroScan => 22,
             Self::CancelScan => 23,
             Self::Rescan => 24,
@@ -451,6 +455,8 @@ enum BtnIcon {
     ChevronUp,
     Shield,
     Gear,
+    Globe,
+    GitBranch,
     DotEmerald,
     DotCoral,
 }
@@ -889,18 +895,21 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
     }
 
     // Utility pills above live monitor.
+    let links_h = s(32);
+    let links_y = sb.bottom - links_h - s(12);
     let mon_h = s(106);
     let mon_rect = Rect::new(
         sb.left + s(12),
-        sb.bottom - mon_h - s(12),
+        links_y - s(8) - mon_h,
         sb.width() - s(24),
         mon_h,
     );
     let util_y = mon_rect.top - s(42);
     let util_gap = s(6);
     let half_w = (mon_rect.width() - util_gap) / 2;
+    let right_w = mon_rect.width() - util_gap - half_w;
     let admin_rect = Rect::new(mon_rect.left, util_y, half_w, s(32));
-    let set_rect = Rect::new(admin_rect.right + util_gap, util_y, half_w, s(32));
+    let set_rect = Rect::new(admin_rect.right + util_gap, util_y, right_w, s(32));
     draw_liquid_glass_button(
         ctx,
         PillOpts {
@@ -1018,6 +1027,38 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
             }
         }
     }
+
+    // External project and portfolio links footer row.
+    let portfolio_rect = Rect::new(mon_rect.left, links_y, half_w, links_h);
+    let github_rect = Rect::new(portfolio_rect.right + util_gap, links_y, right_w, links_h);
+    draw_liquid_glass_button(
+        ctx,
+        PillOpts {
+            id: HitId::Portfolio,
+            rect: portfolio_rect,
+            label: copy::SIDEBAR_PORTFOLIO,
+            icon: BtnIcon::Globe,
+            tone: LiquidTone::Clear,
+            active: false,
+            enabled: true,
+            danger: false,
+        },
+        frame,
+    );
+    draw_liquid_glass_button(
+        ctx,
+        PillOpts {
+            id: HitId::GitHub,
+            rect: github_rect,
+            label: copy::SIDEBAR_GITHUB,
+            icon: BtnIcon::GitBranch,
+            tone: LiquidTone::Clear,
+            active: false,
+            enabled: true,
+            danger: false,
+        },
+        frame,
+    );
 }
 
 fn nav_badge(data: &ViewData<'_>, mode: Mode) -> Option<String> {
@@ -3609,6 +3650,8 @@ fn draw_liquid_glass_button(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut
                     BtnIcon::ChevronUp => g.draw_chevron_up_icon(icx, icy, ir, ic),
                     BtnIcon::Shield => g.draw_shield_icon(icx, icy, ir, ic),
                     BtnIcon::Gear => g.draw_gear_icon(icx, icy, ir, ic),
+                    BtnIcon::Globe => g.draw_globe_icon(icx, icy, ir, ic),
+                    BtnIcon::GitBranch => g.draw_git_branch_icon(icx, icy, ir, ic),
                     BtnIcon::DotEmerald => {
                         g.fill_circle(
                             icx - s(2) as f32,

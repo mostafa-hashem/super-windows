@@ -145,6 +145,17 @@ pub fn open_settings() -> io::Result<()> {
     .map(|_| ())
 }
 
+pub fn open_url(url: &str) -> io::Result<()> {
+    if !url.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Only HTTPS URLs can be opened in the browser",
+        ));
+    }
+    let _apartment = Apartment::new()?;
+    execute(Some(OsStr::new("open")), OsStr::new(url), "", None, false).map(|_| ())
+}
+
 pub fn launch_elevated(executable: &Path) -> io::Result<()> {
     let _apartment = Apartment::new()?;
     execute(
@@ -515,5 +526,20 @@ pub(super) fn app_bitmap(app_id: &str, size: i32) -> io::Result<Handle> {
         image = null_mut();
         check(get_image(item.0, requested, 0x0000, &mut image))?;
         Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::open_url;
+
+    #[test]
+    fn open_url_rejects_non_https_schemes() {
+        for invalid in ["http://example.com", "file:///C:/Windows", "cmd.exe", ""] {
+            let err = open_url(invalid).expect_err("non-HTTPS URL must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }
