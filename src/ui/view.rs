@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use super::gdiplus::{self, GlowStyle, Graphics, RingStyle, ScannerStyle};
-use super::glass::{Animator, Canvas, Color, Rect, Theme, mix};
-use super::native::font;
-use super::surface::{BackdropCache, OrbCache};
+use super::gdiplus::{self, GlowStyle, Graphics, ScannerStyle};
+use super::glass::{self, Animator, Canvas, ClipGuard, Color, Rect, Theme, mix};
+use super::native::{font_with_face, has_font_family};
+use super::surface::{self, Backbuffer, BackdropCache, GlowBlit, OrbCache, TelemetryRingCache};
 use crate::analyzer::{AnalyzerEntry, AnalyzerSnapshot};
 use crate::cleaner::{CleanCategory, CleanItem, DeleteMode, PathProtection, SafetyLevel};
 use crate::cleanup::{AppSizeReport, Candidate, Kind, PreviewItem};
@@ -191,6 +192,7 @@ pub struct SceneFrame {
     pub scrollbar_track: Rect,
     pub scrollbar_thumb: Rect,
     pub sidebar_target_y: f32,
+    pub hero_cta_center: Option<(i32, i32, i32)>,
     pub search_rect: Option<Rect>,
     pub dll_rect: Option<Rect>,
 }
@@ -230,16 +232,32 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn new(dpi: i32) -> Self {
+        let has_var = has_font_family("Segoe UI Variable Display");
+        let display = if has_var {
+            "Segoe UI Variable Display"
+        } else {
+            "Segoe UI"
+        };
+        let text = if has_var {
+            "Segoe UI Variable Text"
+        } else {
+            "Segoe UI"
+        };
+        let small = if has_var {
+            "Segoe UI Variable Small"
+        } else {
+            "Segoe UI"
+        };
         Self {
-            small: font(dpi, 9, 400),
-            small_bold: font(dpi, 9, 600),
-            eyebrow: font(dpi, 8, 700),
-            body: font(dpi, 10, 400),
-            body_bold: font(dpi, 10, 600),
-            heading: font(dpi, 12, 600),
-            title: font(dpi, 20, 700),
-            hero: font(dpi, 24, 700),
-            scan_btn: font(dpi, 14, 600),
+            small: font_with_face(dpi, 9, 400, small),
+            small_bold: font_with_face(dpi, 9, 600, small),
+            eyebrow: font_with_face(dpi, 8, 700, small),
+            body: font_with_face(dpi, 10, 400, text),
+            body_bold: font_with_face(dpi, 10, 600, text),
+            heading: font_with_face(dpi, 13, 600, display),
+            title: font_with_face(dpi, 21, 700, display),
+            hero: font_with_face(dpi, 28, 700, display),
+            scan_btn: font_with_face(dpi, 16, 600, display),
         }
     }
 }
@@ -279,10 +297,11 @@ pub struct ViewData<'a> {
     pub scanning: bool,
     pub can_cancel_scan: bool,
     pub sfc_running: bool,
-    pub hovered: Option<HitId>,
     pub focused: Option<HitId>,
     pub confirm: Option<ConfirmView<'a>>,
     pub search_query: &'a str,
+    pub search_focused: bool,
+    pub dll_focused: bool,
 
     // Apps
     pub apps: &'a [App],
@@ -328,11 +347,16 @@ pub struct ViewData<'a> {
     pub repair_selected_row: Option<usize>,
 }
 
+/// Synchronizes GDI and GDI+ writes on the shared 32-bit DIB backbuffer with zero per-frame allocation.
 struct RenderCtx<'a> {
-    c: Canvas,
+    dc: Handle,
+    gfx_ref: Option<&'a Graphics>,
+    gdi_dirty: Cell<bool>,
+    gdip_dirty: Cell<bool>,
     theme: &'a Theme,
     fonts: &'a Fonts,
     orbs: &'a OrbCache,
+    telemetry_rings: &'a TelemetryRingCache,
     anim: &'a Animator,
     data: &'a ViewData<'a>,
     accent_a: Color,
@@ -340,7 +364,7 @@ struct RenderCtx<'a> {
     dpi: i32,
 }
 
-impl RenderCtx<'_> {
+impl<'a> RenderCtx<'a> {
     fn s(&self, v: i32) -> i32 {
         v * self.dpi / 96
     }
@@ -356,6 +380,76 @@ impl RenderCtx<'_> {
     fn is_focused(&self, id: HitId) -> bool {
         self.data.focused == Some(id)
     }
+
+    /// Returns the persistent GDI+ context, flushing any prior GDI draws first.
+    fn gfx(&self) -> Option<&'a Graphics> {
+        let g = self.gfx_ref?;
+        if self.gdi_dirty.get() {
+            glass::gdi_flush();
+            self.gdi_dirty.set(false);
+        }
+        self.gdip_dirty.set(true);
+        Some(g)
+    }
+
+    /// Returns the GDI canvas handle, flushing any prior GDI+ draws first.
+    fn gdi(&self) -> Canvas {
+        if self.gdip_dirty.get() {
+            if let Some(g) = self.gfx_ref {
+                g.flush();
+            }
+            self.gdip_dirty.set(false);
+        }
+        self.gdi_dirty.set(true);
+        Canvas(self.dc)
+    }
+
+    fn flush_all(&self) {
+        if self.gdip_dirty.get() {
+            if let Some(g) = self.gfx_ref {
+                g.flush();
+            }
+            self.gdip_dirty.set(false);
+        }
+        if self.gdi_dirty.get() {
+            glass::gdi_flush();
+            self.gdi_dirty.set(false);
+        }
+    }
+
+    fn begin_dual_clip(&self, rect: Rect) -> DualClipGuard<'a> {
+        self.flush_all();
+        let dc_clip = Canvas(self.dc).begin_clip(rect);
+        if let Some(g) = self.gfx_ref {
+            g.set_clip_rect(rect);
+        }
+        DualClipGuard {
+            _dc_clip: dc_clip,
+            gfx: self.gfx_ref,
+        }
+    }
+}
+
+struct DualClipGuard<'a> {
+    _dc_clip: ClipGuard,
+    gfx: Option<&'a Graphics>,
+}
+
+impl Drop for DualClipGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.gfx {
+            g.reset_clip();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnIcon {
+    None,
+    Refresh,
+    ChevronUp,
+    Shield,
+    Gear,
 }
 
 #[derive(Clone, Copy)]
@@ -363,9 +457,25 @@ struct PillOpts<'a> {
     id: HitId,
     rect: Rect,
     label: &'a str,
+    icon: BtnIcon,
     active: bool,
     enabled: bool,
     danger: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SearchBoxOpts {
+    rect: Rect,
+    focused: bool,
+    show_clear: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SegItem<'a> {
+    id: HitId,
+    label: &'a str,
+    active: bool,
+    enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -383,20 +493,41 @@ struct ScrollGeom {
     count: usize,
 }
 
-pub struct Surfaces {
-    pub backbuffer: super::surface::Backbuffer,
-    pub backdrop: BackdropCache,
-    pub orbs: OrbCache,
+#[derive(Clone, Copy)]
+struct LeftoverRowOpts<'a> {
+    idx: usize,
+    kind: Kind,
+    location: &'a str,
+    bytes: Option<u64>,
+    show_check: bool,
+    checked: bool,
 }
 
-impl Default for Surfaces {
-    fn default() -> Self {
-        Self {
-            backbuffer: super::surface::Backbuffer::default(),
-            backdrop: BackdropCache::default(),
-            orbs: OrbCache::default(),
-        }
+#[derive(Clone, Copy)]
+struct HeroMetrics {
+    scale: f32,
+    dpi: i32,
+}
+
+impl HeroMetrics {
+    fn for_area(area: Rect, dpi: i32) -> Self {
+        let scale = (area.height() as f32 / 690.0)
+            .min(area.width() as f32 / 880.0)
+            .clamp(0.84, 1.24);
+        Self { scale, dpi }
     }
+
+    fn hs(self, v: i32) -> i32 {
+        (v as f32 * self.scale * (self.dpi as f32 / 96.0)).round() as i32
+    }
+}
+
+#[derive(Default)]
+pub struct Surfaces {
+    pub backbuffer: Backbuffer,
+    pub backdrop: BackdropCache,
+    pub orbs: OrbCache,
+    pub telemetry_rings: TelemetryRingCache,
 }
 
 pub fn nav_item_rect(dpi: i32, mode: Mode) -> Rect {
@@ -406,12 +537,11 @@ pub fn nav_item_rect(dpi: i32, mode: Mode) -> Rect {
     let sb_w = s(232);
     let x = sb_left + s(12);
     let w = sb_w - s(24);
-    let h = s(40);
-    let y = match mode {
-        Mode::SmartClean => sb_top + s(82),
-        Mode::Apps => sb_top + s(156),
-        Mode::DiskAnalyzer => sb_top + s(201),
-        Mode::SystemRepair => sb_top + s(246),
+    let (y, h) = match mode {
+        Mode::SmartClean => (sb_top + s(38), s(44)),
+        Mode::Apps => (sb_top + s(130), s(42)),
+        Mode::DiskAnalyzer => (sb_top + s(178), s(42)),
+        Mode::SystemRepair => (sb_top + s(226), s(42)),
     };
     Rect::new(x, y, w, h)
 }
@@ -432,62 +562,39 @@ fn content_rect(width: i32, height: i32, dpi: i32) -> Rect {
     )
 }
 
-fn paint_static_backdrop(dc: Handle, width: i32, height: i32, mode: Mode, theme: &Theme, dpi: i32) {
+fn paint_static_backdrop(buf: &Backbuffer, mode: Mode, theme: &Theme, dpi: i32) {
     let s = |v: i32| v * dpi / 96;
-    let c = Canvas(dc);
-    let full = Rect::new(0, 0, width, height);
+    let full = Rect::new(0, 0, buf.width(), buf.height());
     let (accent_a, accent_b) = theme.mode_accents(mode.index());
 
     if theme.contrast {
+        let c = Canvas(buf.dc());
         c.fill(full, theme.background);
-        let sb = sidebar_rect(height, dpi);
+        let sb = sidebar_rect(buf.height(), dpi);
         c.glass(sb, s(20), theme.border, theme.sidebar, theme.sidebar);
+        buf.gdi_flush();
         return;
     }
 
-    c.gradient(full, mix(theme.background, accent_a, 0.14), theme.background, true);
-    if let Some(g) = Graphics::from_hdc(dc) {
-        let fw = width as f32;
-        let fh = height as f32;
-        // Soft multi-lobe ambient nebula matching Super Mac's atmospheric depth.
-        g.fill_radial_glow(
-            fw * 0.62,
-            fh * 0.08,
-            fw * 0.46,
-            fh * 0.46,
-            gdiplus::argb(74, accent_a),
-            gdiplus::argb(0, accent_a),
-        );
-        g.fill_radial_glow(
-            fw * 0.30,
-            fh * 0.90,
-            fw * 0.40,
-            fh * 0.40,
-            gdiplus::argb(50, accent_b),
-            gdiplus::argb(0, accent_b),
-        );
-        g.fill_radial_glow(
-            fw * 0.90,
-            fh * 0.56,
-            fw * 0.30,
-            fh * 0.38,
-            gdiplus::argb(34, accent_b),
-            gdiplus::argb(0, accent_b),
-        );
-        let sb = sidebar_rect(height, dpi);
+    surface::paint_nebula_backdrop(buf, theme.background, accent_a, accent_b);
+    buf.gdi_flush();
+    if let Some(g) = buf.graphics() {
+        let sb = sidebar_rect(buf.height(), dpi);
         g.glass_card(
             sb,
             s(20) as f32,
-            gdiplus::argb(232, mix(theme.sidebar, accent_a, 0.05)),
-            gdiplus::argb(242, mix(theme.sidebar, theme.background, 0.16)),
-            gdiplus::argb(110, theme.border),
-            42,
+            gdiplus::argb(228, mix(theme.sidebar, accent_a, 0.04)),
+            gdiplus::argb(238, mix(theme.sidebar, theme.background, 0.20)),
+            gdiplus::white_argb(26),
+            46,
         );
+        g.flush();
     }
 }
 
 pub fn render_scene(
     target_dc: Handle,
+    use_backbuffer: bool,
     theme: &Theme,
     fonts: &Fonts,
     surfaces: &mut Surfaces,
@@ -497,18 +604,62 @@ pub fn render_scene(
     let mut frame = SceneFrame::default();
     let w = data.width.max(1);
     let h = data.height.max(1);
-    surfaces.orbs.ensure(data.dpi, theme);
-    surfaces.backdrop.ensure(target_dc, w, h, data.mode.index(), theme.contrast, |dc| {
-        paint_static_backdrop(dc, w, h, data.mode, theme, data.dpi);
+    let dc = if use_backbuffer {
+        surfaces.backbuffer.dc()
+    } else {
+        target_dc
+    };
+    let gfx_ref = if use_backbuffer {
+        surfaces.backbuffer.graphics()
+    } else {
+        None
+    };
+
+    let backdrop = &mut surfaces.backdrop;
+    let orbs = &mut surfaces.orbs;
+    let telemetry_rings = &mut surfaces.telemetry_rings;
+
+    orbs.ensure(data.dpi, theme);
+    backdrop.ensure(dc, w, h, data.mode.index(), theme.contrast, |buf| {
+        paint_static_backdrop(buf, data.mode, theme, data.dpi);
     });
-    surfaces.backdrop.blit(target_dc, anim.mode_crossfade());
+    backdrop.blit(dc, anim.mode_crossfade());
+
+    let area = content_rect(w, h, data.dpi);
+    let show_hero = is_hero_landing(data);
+    if data.scanning {
+        let s = |v: i32| v * data.dpi / 96;
+        let outer_r = (area.height() as f32 * 0.27)
+            .min(area.width() as f32 * 0.20)
+            .clamp(s(96) as f32, s(164) as f32);
+        orbs.ensure_hero_size(data.dpi, theme, (outer_r * 1.56).round() as i32);
+    } else if show_hero {
+        let hm = HeroMetrics::for_area(area, data.dpi);
+        orbs.ensure_hero_size(data.dpi, theme, hm.hs(224));
+        if data.mode != Mode::DiskAnalyzer {
+            let tel = data.telemetry;
+            let disk_pct = (tel.disk_used_ratio * 100.0).round().clamp(0.0, 100.0) as u8;
+            telemetry_rings.ensure(
+                data.dpi,
+                theme,
+                hm.hs(19),
+                hm.hs(5).max(3),
+                [disk_pct, tel.memory_load_percent, tel.cpu_load_percent],
+            );
+        }
+    }
 
     let (accent_a, accent_b) = theme.mode_accents(data.mode.index());
     let ctx = RenderCtx {
-        c: Canvas(target_dc),
+        dc,
+        gfx_ref,
+        // Backdrop blit ran through GDI BitBlt/AlphaBlend.
+        gdi_dirty: Cell::new(true),
+        gdip_dirty: Cell::new(false),
         theme,
         fonts,
-        orbs: &surfaces.orbs,
+        orbs,
+        telemetry_rings,
         anim,
         data,
         accent_a,
@@ -521,13 +672,13 @@ pub fn render_scene(
 
     paint_sidebar(&ctx, &mut frame);
 
-    let area = content_rect(w, h, data.dpi);
-    let show_hero = is_hero_landing(data);
     if data.scanning {
         paint_scanning_stage(&ctx, area, &mut frame);
     } else if show_hero {
         paint_hero_landing(&ctx, area, &mut frame);
     } else {
+        // Keep headers, toolbars, and native Edit search boxes stationary (zero MoveWindow jitter).
+        // The smooth view_reveal glide runs strictly inside the clipped list viewport.
         match data.mode {
             Mode::SmartClean => paint_clean_workspace(&ctx, area, &mut frame),
             Mode::Apps => paint_apps_workspace(&ctx, area, &mut frame),
@@ -536,6 +687,7 @@ pub fn render_scene(
         }
     }
 
+    ctx.flush_all();
     frame
 }
 
@@ -556,31 +708,38 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
     let s = |v| ctx.s(v);
     let t = ctx.theme;
 
-    // Brand lockup.
-    let bx = sb.left + s(32);
-    let by = sb.top + s(36);
-    if !t.contrast {
-        ctx.orbs.draw_brand(ctx.c.0, bx, by);
-    } else {
-        let tile = Rect::new(sb.left + s(16), sb.top + s(20), s(32), s(32));
-        ctx.c.glass(tile, s(8), t.accent, t.raised, t.surface);
-    }
-    ctx.c.text(
-        Rect::new(sb.left + s(58), sb.top + s(17), sb.width() - s(70), s(21)),
-        copy::TITLE,
-        ctx.fonts.heading,
-        t.text,
-        false,
-    );
-    ctx.c.text(
-        Rect::new(sb.left + s(58), sb.top + s(38), sb.width() - s(70), s(16)),
-        copy::BRAND_SUBTITLE,
-        ctx.fonts.small,
-        t.muted,
+    // Clean Apple HIG hierarchy: brand lives solely in the window titlebar (zero duplication).
+    ctx.gdi().text(
+        Rect::new(sb.left + s(22), sb.top + s(18), sb.width() - s(44), s(16)),
+        copy::SIDEBAR_OVERVIEW,
+        ctx.fonts.eyebrow,
+        mix(t.muted, t.sidebar, 0.2),
         false,
     );
 
-    // Smoothly sliding active nav pill.
+    // Subtle hairline divider separating primary Overview from Tools.
+    if !t.contrast
+        && let Some(g) = ctx.gfx()
+    {
+        g.draw_line(
+            (sb.left + s(20)) as f32,
+            (sb.top + s(96)) as f32,
+            (sb.right - s(20)) as f32,
+            (sb.top + s(96)) as f32,
+            gdiplus::white_argb(18),
+            1.0,
+        );
+    }
+
+    ctx.gdi().text(
+        Rect::new(sb.left + s(22), sb.top + s(110), sb.width() - s(44), s(16)),
+        copy::SIDEBAR_TOOLS,
+        ctx.fonts.eyebrow,
+        mix(t.muted, t.sidebar, 0.2),
+        false,
+    );
+
+    // Damped-spring sliding active nav pill + velocity-reactive glowing left indicator bar.
     let sample_nav = nav_item_rect(ctx.dpi, ctx.data.mode);
     let pill = Rect::new(
         sample_nav.left,
@@ -589,28 +748,31 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
         sample_nav.height(),
     );
     if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
+        && let Some(g) = ctx.gfx()
     {
         g.glass_card(
             pill,
-            s(11) as f32,
-            gdiplus::argb(225, mix(t.raised, ctx.accent_a, 0.28)),
-            gdiplus::argb(210, mix(t.surface, ctx.accent_b, 0.16)),
-            gdiplus::argb(180, mix(t.border, ctx.accent_a, 0.55)),
+            s(12) as f32,
+            gdiplus::argb(218, mix(t.raised, ctx.accent_a, 0.24)),
+            gdiplus::argb(206, mix(t.surface, ctx.accent_b, 0.14)),
+            gdiplus::white_argb(30),
             44,
         );
+        let stretch = (ctx.anim.sidebar_velocity().abs() / 180.0).min(1.0) * s(10) as f32;
+        let ind_h =
+            (pill.height() - s(20) + stretch.round() as i32).clamp(s(14), pill.height() - s(8));
+        let ind_y = pill.top + (pill.height() - ind_h) / 2;
+        let ind = Rect::new(pill.left + s(5), ind_y, s(3).max(3), ind_h);
+        g.fill_round_rect_gradient(
+            ind,
+            2.0,
+            gdiplus::argb(255, ctx.accent_a),
+            gdiplus::argb(255, ctx.accent_b),
+            true,
+        );
     } else {
-        ctx.c.glass(pill, s(11), t.accent, t.raised, t.surface);
+        ctx.gdi().glass(pill, s(12), t.accent, t.raised, t.surface);
     }
-
-    // Section header.
-    ctx.c.text(
-        Rect::new(sb.left + s(20), sb.top + s(133), sb.width() - s(40), s(16)),
-        copy::SIDEBAR_TOOLS,
-        ctx.fonts.eyebrow,
-        t.muted,
-        false,
-    );
 
     let can_switch = !ctx.data.action_busy && !ctx.data.app_reviewing && ctx.data.confirm.is_none();
     for mode in Mode::ALL {
@@ -620,22 +782,26 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
         let hov = ctx.hover(id);
         frame.push(id, r, can_switch);
 
-        if !active && hov > 0.02 && !t.contrast {
-            let alpha = (hov * 115.0).round() as u8;
-            if let Some(g) = Graphics::from_hdc(ctx.c.0) {
-                g.fill_round_rect(r, s(11) as f32, gdiplus::argb(alpha, t.raised));
-            }
+        if !active
+            && hov > 0.02
+            && !t.contrast
+            && let Some(g) = ctx.gfx()
+        {
+            let alpha = (hov * 96.0).round() as u8;
+            g.fill_round_rect(r, s(12) as f32, gdiplus::argb(alpha, t.raised));
         }
-        if ctx.is_focused(id) && !t.contrast {
-            if let Some(g) = Graphics::from_hdc(ctx.c.0) {
-                g.stroke_round_rect(r, s(11) as f32, gdiplus::argb(200, ctx.accent_a), 1.4);
-            }
+        if ctx.is_focused(id)
+            && !t.contrast
+            && let Some(g) = ctx.gfx()
+        {
+            g.stroke_round_rect(r, s(12) as f32, gdiplus::argb(200, ctx.accent_a), 1.4);
         }
 
-        let icon_cx = r.left + s(20);
+        let icon_cx = r.left + s(24);
         let icon_cy = r.top + r.height() / 2;
         if !t.contrast {
-            ctx.orbs.draw_nav(ctx.c.0, mode.index(), icon_cx, icon_cy);
+            ctx.orbs
+                .draw_nav(ctx.gdi().0, mode.index(), icon_cx, icon_cy);
         }
 
         let badge = nav_badge(ctx.data, mode);
@@ -643,43 +809,76 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
         let label_color = if active {
             t.text
         } else if can_switch {
-            mix(t.muted, t.text, 0.35 + hov * 0.65)
+            mix(t.muted, t.text, 0.32 + hov * 0.68)
         } else {
             mix(t.muted, t.sidebar, 0.35)
         };
-        ctx.c.text(
-            Rect::new(r.left + s(40), r.top, r.width() - s(48) - badge_w, r.height()),
+        ctx.gdi().text(
+            Rect::new(
+                r.left + s(44),
+                r.top,
+                r.width() - s(52) - badge_w,
+                r.height(),
+            ),
             mode.label(),
-            if active { ctx.fonts.body_bold } else { ctx.fonts.body },
+            if active {
+                ctx.fonts.body_bold
+            } else {
+                ctx.fonts.body
+            },
             label_color,
             false,
         );
         if let Some(text) = badge {
             let bw = if text.len() > 4 { s(56) } else { s(34) };
-            let br = Rect::new(r.right - bw - s(8), r.top + s(10), bw, s(20));
+            let br = Rect::new(
+                r.right - bw - s(8),
+                r.top + (r.height() - s(20)) / 2,
+                bw,
+                s(20),
+            );
             let (bg, ink) = match mode {
                 Mode::SystemRepair => (mix(t.surface, t.danger, 0.28), t.danger),
                 _ => (mix(t.field, t.raised, 0.85), t.text),
             };
-            ctx.c.glass(br, s(10), mix(t.border, bg, 0.4), bg, bg);
-            ctx.c.text(br, &text, ctx.fonts.eyebrow, ink, true);
+            if !t.contrast
+                && let Some(g) = ctx.gfx()
+            {
+                g.glass_card(
+                    br,
+                    s(10) as f32,
+                    gdiplus::argb(230, bg),
+                    gdiplus::argb(230, bg),
+                    gdiplus::white_argb(24),
+                    18,
+                );
+            } else {
+                ctx.gdi().glass(br, s(10), mix(t.border, bg, 0.4), bg, bg);
+            }
+            ctx.gdi().text(br, &text, ctx.fonts.eyebrow, ink, true);
         }
     }
 
     // Utility pills above live monitor.
     let mon_h = s(106);
-    let mon_rect = Rect::new(sb.left + s(12), sb.bottom - mon_h - s(12), sb.width() - s(24), mon_h);
-    let util_y = mon_rect.top - s(38);
+    let mon_rect = Rect::new(
+        sb.left + s(12),
+        sb.bottom - mon_h - s(12),
+        sb.width() - s(24),
+        mon_h,
+    );
+    let util_y = mon_rect.top - s(42);
     let util_gap = s(6);
     let half_w = (mon_rect.width() - util_gap) / 2;
-    let admin_rect = Rect::new(mon_rect.left, util_y, half_w, s(28));
-    let set_rect = Rect::new(admin_rect.right + util_gap, util_y, half_w, s(28));
+    let admin_rect = Rect::new(mon_rect.left, util_y, half_w, s(32));
+    let set_rect = Rect::new(admin_rect.right + util_gap, util_y, half_w, s(32));
     draw_glass_pill(
         ctx,
         PillOpts {
             id: HitId::Admin,
             rect: admin_rect,
             label: copy::ADMIN_BADGE,
+            icon: BtnIcon::Shield,
             active: ctx.data.elevated,
             enabled: can_switch && !ctx.data.elevated,
             danger: false,
@@ -692,6 +891,7 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
             id: HitId::Settings,
             rect: set_rect,
             label: copy::SIDEBAR_SETTINGS,
+            icon: BtnIcon::Gear,
             active: false,
             enabled: true,
             danger: false,
@@ -699,20 +899,20 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
         frame,
     );
 
-    // Bottom Live System Health Card matching Super Mac.
+    // Bottom Live System Health Card (quiet obsidian glass).
     if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
+        && let Some(g) = ctx.gfx()
     {
         g.glass_card(
             mon_rect,
             s(14) as f32,
-            gdiplus::argb(185, t.field),
-            gdiplus::argb(215, mix(t.field, t.background, 0.35)),
-            gdiplus::argb(105, t.border),
+            gdiplus::argb(176, t.field),
+            gdiplus::argb(212, mix(t.field, t.background, 0.42)),
+            gdiplus::white_argb(22),
             24,
         );
     } else {
-        ctx.c.glass(mon_rect, s(14), t.border, t.field, t.field);
+        ctx.gdi().glass(mon_rect, s(14), t.border, t.field, t.field);
     }
     let tel = ctx.data.telemetry;
     let bars = [
@@ -739,29 +939,47 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
         ),
     ];
     for (idx, (label, val, ratio, c1, c2)) in bars.into_iter().enumerate() {
-        let y = mon_rect.top + s(12) + idx as i32 * s(30);
+        let y = mon_rect.top + s(13) + idx as i32 * s(30);
         let x = mon_rect.left + s(12);
         let w = mon_rect.width() - s(24);
-        ctx.c.text(Rect::new(x, y, w / 2, s(14)), label, ctx.fonts.small_bold, c1, false);
-        ctx.c
-            .text_right(Rect::new(x + w / 2, y, w / 2, s(14)), &val, ctx.fonts.small, t.muted);
-        let track = Rect::new(x, y + s(17), w, s(5));
-        ctx.c.round(track, s(3), mix(t.background, t.border, 0.35));
+        ctx.gdi().text(
+            Rect::new(x, y, w / 2, s(14)),
+            label,
+            ctx.fonts.small_bold,
+            c1,
+            false,
+        );
+        ctx.gdi().text_right(
+            Rect::new(x + w / 2, y, w / 2, s(14)),
+            &val,
+            ctx.fonts.small,
+            t.muted,
+        );
+        let track = Rect::new(x, y + s(17), w, s(4).max(3));
         let fill_w = (w as f32 * ratio.clamp(0.0, 1.0)).round() as i32;
-        if fill_w > 0 {
-            let fill = Rect::new(track.left, track.top, fill_w.max(s(5)), track.height());
-            if !t.contrast
-                && let Some(g) = Graphics::from_hdc(ctx.c.0)
-            {
+        if !t.contrast
+            && let Some(g) = ctx.gfx()
+        {
+            g.fill_round_rect(track, s(2) as f32, gdiplus::white_argb(20));
+            if fill_w > 0 {
+                let fill = Rect::new(track.left, track.top, fill_w.max(s(4)), track.height());
                 g.fill_round_rect_gradient(
                     fill,
-                    s(3) as f32,
+                    s(2) as f32,
                     gdiplus::argb(255, c1),
                     gdiplus::argb(255, c2),
                     false,
                 );
-            } else {
-                ctx.c.round(fill, s(3), c1);
+            }
+        } else {
+            ctx.gdi()
+                .round(track, s(2), mix(t.background, t.border, 0.35));
+            if fill_w > 0 {
+                ctx.gdi().round(
+                    Rect::new(track.left, track.top, fill_w.max(s(4)), track.height()),
+                    s(2),
+                    c1,
+                );
             }
         }
     }
@@ -782,118 +1000,319 @@ fn nav_badge(data: &ViewData<'_>, mode: Mode) -> Option<String> {
 }
 
 fn paint_hero_landing(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame) {
+    let hm = HeroMetrics::for_area(area, ctx.dpi);
+    let hs = |v| hm.hs(v);
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let cx = area.left + area.width() / 2;
-    let block_h = s(515);
-    let top = area.top + ((area.height() - block_h) / 2).max(s(10));
+    let block_h = hs(560);
+    let top = area.top + ((area.height() - block_h) / 2).max(s(6));
+
+    // Graceful staggered entrance reveals (orb -> typography -> chips/cards -> CTA).
+    let r_orb = ctx.anim.view_reveal_stagger(0.0);
+    let r_text = ctx.anim.view_reveal_stagger(0.12);
+    let r_cards = ctx.anim.view_reveal_stagger(0.22);
+    let r_cta = ctx.anim.view_reveal_stagger(0.30);
+    let orb_enter_y = ((1.0 - r_orb) * s(12) as f32).round() as i32;
+    let text_enter_y = ((1.0 - r_text) * s(14) as f32).round() as i32;
+    let cards_enter_y = ((1.0 - r_cards) * s(16) as f32).round() as i32;
+    let cta_enter_y = ((1.0 - r_cta) * s(18) as f32).round() as i32;
+
     let elapsed = ctx.anim.elapsed_secs(t.motion_enabled);
-    let bob = if t.motion_enabled {
-        (elapsed * 2.0).sin() * (s(4) as f32)
+    let bob_norm = if t.motion_enabled {
+        (elapsed * 1.65).sin()
     } else {
         0.0
     };
-    let orb_cy = top + s(76) + bob.round() as i32;
+    let bob = bob_norm * (hs(8) as f32);
+    let orb_base_cy = top + hs(100) + orb_enter_y;
+
+    // Silky 3D cursor parallax on the centerpiece orb and bokeh motes.
+    let (par_x, par_y) = if t.motion_enabled
+        && let Some((mx, my)) = ctx.anim.cursor_smooth()
+    {
+        let nx = ((mx - cx as f32) / (area.width() as f32 * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        let ny =
+            ((my - orb_base_cy as f32) / (area.height() as f32 * 0.5).max(1.0)).clamp(-1.0, 1.0);
+        (nx, ny)
+    } else {
+        (0.0, 0.0)
+    };
+    let orb_px = (par_x * hs(6) as f32).round() as i32;
+    let orb_py = (par_y * hs(4) as f32).round() as i32;
+    let mote_px = (par_x * hs(11) as f32).round() as i32;
+    let mote_py = (par_y * hs(7) as f32).round() as i32;
+    let orb_cx = cx + orb_px;
+    let orb_cy = orb_base_cy + bob.round() as i32 + orb_py;
+    let mode_idx = ctx.data.mode.index();
 
     if !t.contrast {
-        let pulse_scale = s(176) + ((elapsed * 1.8).sin() * s(3) as f32).round() as i32;
-        ctx.orbs.draw_hero(ctx.c.0, ctx.data.mode.index(), cx, orb_cy, pulse_scale);
+        // Luminous VisionOS-inspired breathing aurora (no harsh static geometric ellipses).
+        let aura_pulse = 0.5 + 0.5 * (elapsed * 1.35).sin();
+        let p_alpha = ((74.0 + aura_pulse * 32.0) * r_orb).round() as u8;
+        let s_alpha = ((52.0 + (1.0 - aura_pulse) * 28.0) * r_orb).round() as u8;
+        ctx.orbs.draw_glow_primary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: cx + orb_px / 2,
+                cy: orb_base_cy + orb_py / 2,
+                rx: hs(178),
+                ry: hs(142),
+                alpha: p_alpha,
+            },
+        );
+        ctx.orbs.draw_glow_secondary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: cx + hs(22) + orb_px / 2,
+                cy: orb_base_cy + hs(14) + orb_py / 2,
+                rx: hs(142),
+                ry: hs(116),
+                alpha: s_alpha,
+            },
+        );
+
+        // Synchronized floor reflection pool reacting smoothly to the orb's float height.
+        let floor_y = top + hs(182) + orb_enter_y;
+        let floor_rx = (hs(70) as f32 * (1.0 - bob_norm * 0.14)).round() as i32;
+        let floor_alpha = ((54.0 + bob_norm * 18.0) * r_orb).round() as u8;
+        ctx.orbs.draw_glow_primary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: cx + orb_px / 3,
+                cy: floor_y,
+                rx: floor_rx,
+                ry: hs(14),
+                alpha: floor_alpha,
+            },
+        );
+
+        // Crisp 1:1 native hero orb with smooth fade + zoom materialization on reveal.
+        let orb_size = (hs(224) as f32 * (0.90 + 0.10 * r_orb)).round() as i32;
+        let orb_alpha = (255.0 * r_orb).round() as u8;
+        ctx.orbs
+            .draw_hero_scaled(ctx.gdi().0, mode_idx, orb_cx, orb_cy, orb_size, orb_alpha);
+
+        // 3 soft out-of-focus luminous bokeh motes gliding gently with deeper 3D parallax.
+        let motes = [
+            (
+                0.72_f32,
+                0.0_f32,
+                hs(102) as f32,
+                hs(30) as f32,
+                hs(14),
+                true,
+            ),
+            (
+                -0.54_f32,
+                2.1_f32,
+                hs(116) as f32,
+                hs(36) as f32,
+                hs(12),
+                false,
+            ),
+            (
+                0.42_f32,
+                4.2_f32,
+                hs(108) as f32,
+                hs(32) as f32,
+                hs(10),
+                true,
+            ),
+        ];
+        for (speed, phase, rx, ry, glow_r, is_white) in motes {
+            let angle = elapsed * speed + phase;
+            let mx = cx + mote_px + (angle.cos() * rx).round() as i32;
+            let my = orb_cy + mote_py + (angle.sin() * ry).round() as i32;
+            let depth = 0.5 + 0.5 * angle.sin();
+            let alpha = ((78.0 + depth * 138.0) * r_orb).round() as u8;
+            if is_white {
+                ctx.orbs.draw_glow_white(
+                    ctx.gdi().0,
+                    GlowBlit {
+                        cx: mx,
+                        cy: my,
+                        rx: glow_r,
+                        ry: glow_r,
+                        alpha,
+                    },
+                );
+            } else {
+                ctx.orbs.draw_glow_secondary(
+                    ctx.gdi().0,
+                    mode_idx,
+                    GlowBlit {
+                        cx: mx,
+                        cy: my,
+                        rx: glow_r,
+                        ry: glow_r,
+                        alpha,
+                    },
+                );
+            }
+        }
     } else {
-        let r = Rect::new(cx - s(46), orb_cy - s(46), s(92), s(92));
-        ctx.c.glass(r, s(46), t.accent, t.raised, t.surface);
+        let r = hs(62);
+        let box_r = Rect::new(cx - r, orb_cy - r, r * 2, r * 2);
+        ctx.gdi().glass(box_r, r, t.accent, t.raised, t.surface);
     }
 
     let (title, subtitle, pills): (&str, &str, &[&str; 3]) = match ctx.data.mode {
-        Mode::DiskAnalyzer => (copy::HERO_TITLE_DISK, copy::HERO_SUB_DISK, &copy::DISK_PILLS),
+        Mode::DiskAnalyzer => (
+            copy::HERO_TITLE_DISK,
+            copy::HERO_SUB_DISK,
+            &copy::DISK_PILLS,
+        ),
         Mode::SystemRepair => (
             copy::HERO_TITLE_REPAIR,
             copy::HERO_SUB_REPAIR,
             &copy::REPAIR_PILLS,
         ),
-        _ => (copy::HERO_TITLE_CLEAN, copy::HERO_SUB_CLEAN, &copy::CLEAN_PILLS),
+        _ => (
+            copy::HERO_TITLE_CLEAN,
+            copy::HERO_SUB_CLEAN,
+            &copy::CLEAN_PILLS,
+        ),
     };
 
-    ctx.c.text(
-        Rect::new(area.left, top + s(160), area.width(), s(18)),
+    ctx.gdi().text(
+        Rect::new(
+            area.left,
+            top + hs(196) + text_enter_y,
+            area.width(),
+            hs(20),
+        ),
         ctx.data.mode.eyebrow(),
         ctx.fonts.eyebrow,
         mix(ctx.accent_a, t.text, 0.35),
         true,
     );
-    ctx.c.text(
-        Rect::new(area.left + s(12), top + s(182), area.width() - s(24), s(40)),
+    ctx.gdi().text(
+        Rect::new(
+            area.left + s(12),
+            top + hs(218) + text_enter_y,
+            area.width() - s(24),
+            hs(46),
+        ),
         title,
         ctx.fonts.hero,
         t.text,
         true,
     );
-    ctx.c.text_wrap_center(
-        Rect::new(area.left + s(80), top + s(228), (area.width() - s(160)).max(s(220)), s(38)),
+    ctx.gdi().text_wrap_center(
+        Rect::new(
+            area.left + s(64),
+            top + hs(268) + text_enter_y,
+            (area.width() - s(128)).max(s(220)),
+            hs(40),
+        ),
         subtitle,
         ctx.fonts.body,
         t.muted,
     );
 
-    // 3 frosted feature pills.
-    let pill_y = top + s(278);
-    let pill_gap = s(10);
-    let pill_w = s(138);
+    // 3 quiet frosted feature chips with subtle accent dots.
+    let pill_y = top + hs(318) + cards_enter_y;
+    let pill_gap = hs(12);
+    let pill_w = hs(156);
+    let pill_h = hs(34);
     let pills_total = pill_w * 3 + pill_gap * 2;
     let px0 = cx - pills_total / 2;
     for (i, label) in pills.iter().enumerate() {
-        let r = Rect::new(px0 + i as i32 * (pill_w + pill_gap), pill_y, pill_w, s(30));
+        let r = Rect::new(px0 + i as i32 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
         if !t.contrast
-            && let Some(g) = Graphics::from_hdc(ctx.c.0)
+            && let Some(g) = ctx.gfx()
         {
             g.draw_capsule_pill(
                 r,
-                gdiplus::argb(175, mix(t.surface, t.raised, 0.55)),
-                gdiplus::argb(165, mix(t.surface, t.field, 0.3)),
-                gdiplus::argb(115, t.border),
+                gdiplus::argb(168, mix(t.surface, t.raised, 0.50)),
+                gdiplus::argb(162, mix(t.surface, t.field, 0.32)),
+                gdiplus::white_argb(22),
                 32,
             );
+            let dot_c = if i == 1 { ctx.accent_b } else { ctx.accent_a };
+            g.fill_circle(
+                (r.left + hs(14)) as f32,
+                (r.top + pill_h / 2) as f32,
+                hs(3).max(2) as f32,
+                gdiplus::argb(230, dot_c),
+            );
         } else {
-            ctx.c.glass(r, s(15), t.border, t.raised, t.surface);
+            ctx.gdi()
+                .glass(r, pill_h / 2, t.border, t.raised, t.surface);
         }
-        ctx.c.text(r, label, ctx.fonts.small_bold, mix(t.text, t.muted, 0.15), true);
+        ctx.gdi().text(
+            Rect::new(r.left + hs(18), r.top, r.width() - hs(22), r.height()),
+            label,
+            ctx.fonts.small_bold,
+            mix(t.text, t.muted, 0.14),
+            true,
+        );
     }
 
-    // Middle row: Drive selector pills on Disk Analyzer, Live Donut Cards elsewhere.
-    let row_y = top + s(326);
+    // Middle row: Drive selector cards on Disk Analyzer, cached Telemetry Donut Cards elsewhere.
+    let row_y = top + hs(366) + cards_enter_y;
     if ctx.data.mode == Mode::DiskAnalyzer && !ctx.data.drives.is_empty() {
         let show_n = ctx.data.drives.len().min(4);
-        let d_gap = s(10);
-        let d_w = s(142).min((area.width() - s(48) - d_gap * (show_n as i32 - 1)) / show_n as i32);
+        let d_gap = hs(12);
+        let d_w = hs(162).min((area.width() - s(36) - d_gap * (show_n as i32 - 1)) / show_n as i32);
+        let d_h = hs(60);
         let total = d_w * show_n as i32 + d_gap * (show_n as i32 - 1);
         let x0 = cx - total / 2;
         for i in 0..show_n {
             let d = &ctx.data.drives[i];
-            let r = Rect::new(x0 + i as i32 * (d_w + d_gap), row_y, d_w, s(50));
+            let r = Rect::new(x0 + i as i32 * (d_w + d_gap), row_y, d_w, d_h);
             let id = HitId::DiskDrive(i);
             let active = ctx.data.selected_drive == i;
             let hov = ctx.hover(id);
             frame.push(id, r, true);
             if !t.contrast
-                && let Some(g) = Graphics::from_hdc(ctx.c.0)
+                && let Some(g) = ctx.gfx()
             {
                 let (top_c, bot_c, rim_c) = if active {
                     (
-                        gdiplus::argb(220, mix(t.raised, ctx.accent_a, 0.25)),
-                        gdiplus::argb(215, mix(t.surface, ctx.accent_b, 0.15)),
-                        gdiplus::argb(215, ctx.accent_a),
+                        gdiplus::argb(222, mix(t.raised, ctx.accent_a, 0.25)),
+                        gdiplus::argb(216, mix(t.surface, ctx.accent_b, 0.15)),
+                        gdiplus::argb(190, ctx.accent_a),
                     )
                 } else {
                     (
-                        gdiplus::argb(175, mix(t.surface, t.raised, 0.35 + hov * 0.45)),
-                        gdiplus::argb(170, t.surface),
-                        gdiplus::argb(120, mix(t.border, ctx.accent_a, hov * 0.4)),
+                        gdiplus::argb(170, mix(t.surface, t.raised, 0.32 + hov * 0.48)),
+                        gdiplus::argb(166, t.surface),
+                        gdiplus::white_argb((22.0 + hov * 20.0).round() as u8),
                     )
                 };
-                g.glass_card(r, s(12) as f32, top_c, bot_c, rim_c, 34);
+                g.glass_card(r, hs(14) as f32, top_c, bot_c, rim_c, 34);
+                let bar = Rect::new(
+                    r.left + hs(14),
+                    r.bottom - hs(10),
+                    r.width() - hs(28),
+                    hs(4).max(3),
+                );
+                g.fill_round_rect(bar, hs(2) as f32, gdiplus::white_argb(24));
+                let used_ratio = if d.total_bytes > 0 {
+                    (d.total_bytes.saturating_sub(d.free_bytes) as f32 / d.total_bytes as f32)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let fw = (bar.width() as f32 * used_ratio).round() as i32;
+                if fw > 0 {
+                    g.fill_round_rect_gradient(
+                        Rect::new(bar.left, bar.top, fw.max(hs(4)), bar.height()),
+                        hs(2) as f32,
+                        gdiplus::argb(250, ctx.accent_a),
+                        gdiplus::argb(250, ctx.accent_b),
+                        false,
+                    );
+                }
             } else {
-                ctx.c.glass(
+                ctx.gdi().glass(
                     r,
-                    s(12),
+                    hs(14),
                     if active { t.accent } else { t.border },
                     t.raised,
                     t.surface,
@@ -904,15 +1323,15 @@ fn paint_hero_landing(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame) {
             } else {
                 &d.label
             };
-            ctx.c.text(
-                Rect::new(r.left + s(12), r.top + s(7), r.width() - s(24), s(18)),
+            ctx.gdi().text(
+                Rect::new(r.left + hs(12), r.top + hs(8), r.width() - hs(24), hs(19)),
                 &format!("{}:  {d_name}", d.letter),
                 ctx.fonts.body_bold,
                 t.text,
                 true,
             );
-            ctx.c.text(
-                Rect::new(r.left + s(12), r.top + s(26), r.width() - s(24), s(16)),
+            ctx.gdi().text(
+                Rect::new(r.left + hs(12), r.top + hs(28), r.width() - hs(24), hs(16)),
                 &copy::telemetry_disk_sub(d.free_bytes),
                 ctx.fonts.small,
                 t.muted,
@@ -920,57 +1339,115 @@ fn paint_hero_landing(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame) {
             );
         }
     } else {
-        paint_hero_telemetry_cards(ctx, cx, row_y);
+        paint_hero_telemetry_cards(ctx, cx, row_y, hm);
     }
 
-    // Signature large glowing circular Scan / Map CTA button.
+    // Magnetic elastic circular Scan / Map CTA button.
     let cta_id = HitId::HeroScan;
     let hov = ctx.hover(cta_id);
     let prs = ctx.press(cta_id);
-    let base_r = s(54);
-    let vis_r = base_r + (hov * s(3) as f32 - prs * s(3) as f32).round() as i32;
-    let cta_cy = top + s(450);
-    let cta_d = (base_r + s(6)) * 2;
-    let cta_rect = Rect::new(cx - base_r - s(6), cta_cy - base_r - s(6), cta_d, cta_d);
+    let base_r = hs(64);
+    let cta_base_cy = top + hs(492) + cta_enter_y;
+    frame.hero_cta_center = Some((cx, cta_base_cy, base_r));
+    let (mag_x, mag_y) = ctx.anim.cta_magnet();
+    let cta_cx = cx + mag_x.round() as i32;
+    let cta_cy = cta_base_cy + mag_y.round() as i32;
+    let vis_r = (base_r as f32 * ctx.anim.cta_scale() * (0.94 + 0.06 * r_cta)).round() as i32;
+    let cta_d = (base_r + hs(10)) * 2;
+    let cta_rect = Rect::new(
+        cx - base_r - hs(10),
+        cta_base_cy - base_r - hs(10),
+        cta_d,
+        cta_d,
+    );
     frame.push(cta_id, cta_rect, true);
 
     let (c1, c2) = if prs > 0.1 {
-        (mix(ctx.accent_a, t.background, 0.18), mix(ctx.accent_b, t.background, 0.18))
+        (
+            mix(ctx.accent_a, t.background, 0.18),
+            mix(ctx.accent_b, t.background, 0.18),
+        )
     } else {
         (
-            mix(ctx.accent_a, rgb_white(), hov * 0.12),
-            mix(ctx.accent_b, rgb_white(), hov * 0.10),
+            mix(ctx.accent_a, rgb_white(), hov * 0.14),
+            mix(ctx.accent_b, rgb_white(), hov * 0.12),
         )
     };
-    let pulse = 0.5 + 0.5 * (elapsed * 2.4).sin();
-    if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
-    {
-        g.draw_scan_orb_button(
-            cx as f32,
-            cta_cy as f32,
-            vis_r as f32,
-            GlowStyle {
-                start: c1,
-                end: c2,
-                glow_strength: (0.55 + pulse * 0.22 + hov * 0.25).min(1.0),
-                rim: if ctx.is_focused(cta_id) {
-                    gdiplus::white_argb(245)
-                } else {
-                    gdiplus::white_argb(155)
-                },
+    let pulse = 0.5 + 0.5 * (elapsed * 2.2).sin();
+    if !t.contrast {
+        if t.motion_enabled
+            && let Some(g) = ctx.gfx()
+        {
+            let ripple_p = (elapsed * 0.48).fract();
+            let ripple_r = vis_r as f32 + ripple_p * hs(36) as f32;
+            let ripple_a = ((1.0 - ripple_p).powi(2) * (72.0 + hov * 48.0) * r_cta).round() as u8;
+            if ripple_a > 2 {
+                g.draw_ellipse_stroke(
+                    cta_cx as f32,
+                    cta_cy as f32,
+                    ripple_r,
+                    ripple_r,
+                    gdiplus::argb(ripple_a, mix(ctx.accent_a, ctx.accent_b, ripple_p)),
+                    1.5,
+                );
+            }
+        }
+        let glow_r = (vis_r as f32 * (1.72 + pulse * 0.12 + hov * 0.18)).round() as i32;
+        let p_a = ((112.0 + pulse * 46.0 + hov * 60.0) * r_cta)
+            .min(242.0)
+            .round() as u8;
+        let s_a = ((72.0 + (1.0 - pulse) * 32.0 + hov * 44.0) * r_cta)
+            .min(192.0)
+            .round() as u8;
+        ctx.orbs.draw_glow_primary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: cta_cx,
+                cy: cta_cy + hs(2),
+                rx: glow_r,
+                ry: glow_r,
+                alpha: p_a,
             },
         );
+        ctx.orbs.draw_glow_secondary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: cta_cx + hs(8),
+                cy: cta_cy + hs(4),
+                rx: glow_r * 86 / 100,
+                ry: glow_r * 86 / 100,
+                alpha: s_a,
+            },
+        );
+        if let Some(g) = ctx.gfx() {
+            g.draw_scan_orb_button(
+                cta_cx as f32,
+                cta_cy as f32,
+                vis_r as f32,
+                GlowStyle {
+                    start: c1,
+                    end: c2,
+                    rim: if ctx.is_focused(cta_id) {
+                        gdiplus::white_argb(248)
+                    } else {
+                        gdiplus::white_argb(175)
+                    },
+                },
+            );
+        }
     } else {
-        ctx.c.glass(cta_rect.inset(s(6)), base_r, t.accent, c1, c2);
+        ctx.gdi()
+            .glass(cta_rect.inset(hs(10)), base_r, t.accent, c1, c2);
     }
     let btn_text = if ctx.data.mode == Mode::DiskAnalyzer {
         copy::HERO_BTN_MAP
     } else {
         copy::HERO_BTN_SCAN
     };
-    ctx.c.text(
-        Rect::new(cx - vis_r, cta_cy - s(16), vis_r * 2, s(32)),
+    ctx.gdi().text(
+        Rect::new(cta_cx - vis_r, cta_cy - hs(18), vis_r * 2, hs(36)),
         btn_text,
         ctx.fonts.scan_btn,
         t.ink,
@@ -978,12 +1455,12 @@ fn paint_hero_landing(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame) {
     );
 }
 
-fn paint_hero_telemetry_cards(ctx: &RenderCtx<'_>, cx: i32, top_y: i32) {
-    let s = |v| ctx.s(v);
+fn paint_hero_telemetry_cards(ctx: &RenderCtx<'_>, cx: i32, top_y: i32, hm: HeroMetrics) {
+    let hs = |v| hm.hs(v);
     let t = ctx.theme;
-    let gap = s(12);
-    let card_w = s(152);
-    let card_h = s(54);
+    let gap = hs(14);
+    let card_w = hs(178);
+    let card_h = hs(64);
     let total = card_w * 3 + gap * 2;
     let x0 = cx - total / 2;
     let tel = ctx.data.telemetry;
@@ -993,71 +1470,63 @@ fn paint_hero_telemetry_cards(ctx: &RenderCtx<'_>, cx: i32, top_y: i32) {
             copy::TELEMETRY_DISK,
             copy::telemetry_disk_sub(tel.disk_free_bytes),
             disk_pct,
-            tel.disk_used_ratio,
-            t.info,
-            mix(t.info, t.success, 0.4),
         ),
         (
             copy::TELEMETRY_MEMORY,
-            copy::telemetry_memory_sub(tel.memory_used_bytes),
+            copy::telemetry_memory_sub(tel.memory_used_bytes, tel.memory_total_bytes),
             tel.memory_load_percent,
-            tel.memory_load_percent as f32 / 100.0,
-            t.accent,
-            mix(t.accent, t.danger, 0.45),
         ),
         (
             copy::TELEMETRY_CPU,
             copy::telemetry_cpu_sub(tel.cpu_load_percent),
             tel.cpu_load_percent,
-            tel.cpu_load_percent as f32 / 100.0,
-            t.warning,
-            mix(t.warning, t.danger, 0.55),
         ),
     ];
-    for (idx, (label, sub, pct, ratio, c1, c2)) in cards.into_iter().enumerate() {
+    for (idx, (label, sub, pct)) in cards.into_iter().enumerate() {
         let card = Rect::new(x0 + idx as i32 * (card_w + gap), top_y, card_w, card_h);
-        if !t.contrast
-            && let Some(g) = Graphics::from_hdc(ctx.c.0)
-        {
-            g.glass_card(
-                card,
-                s(14) as f32,
-                gdiplus::argb(205, mix(t.surface, t.raised, 0.5)),
-                gdiplus::argb(200, mix(t.surface, t.field, 0.25)),
-                gdiplus::argb(120, t.border),
-                30,
-            );
-            g.draw_ring_gauge(
-                (card.left + s(27)) as f32,
-                (card.top + card_h / 2) as f32,
-                s(15) as f32,
-                RingStyle {
-                    ratio,
-                    primary: c1,
-                    secondary: c2,
-                    track: gdiplus::white_argb(30),
-                    stroke_width: s(4).max(3) as f32,
-                },
-            );
+        let ring_cx = card.left + hs(32);
+        let ring_cy = card.top + card_h / 2;
+        if !t.contrast {
+            if let Some(g) = ctx.gfx() {
+                g.glass_card(
+                    card,
+                    hs(16) as f32,
+                    gdiplus::argb(208, mix(t.surface, t.raised, 0.52)),
+                    gdiplus::argb(204, mix(t.surface, t.field, 0.25)),
+                    gdiplus::argb(126, t.border),
+                    34,
+                );
+            }
+            ctx.telemetry_rings.draw(ctx.gdi().0, idx, ring_cx, ring_cy);
         } else {
-            ctx.c.glass(card, s(14), t.border, t.raised, t.surface);
+            ctx.gdi().glass(card, hs(16), t.border, t.raised, t.surface);
         }
-        ctx.c.text(
-            Rect::new(card.left + s(11), card.top + s(17), s(32), s(20)),
+        ctx.gdi().text(
+            Rect::new(ring_cx - hs(18), ring_cy - hs(10), hs(36), hs(20)),
             &format!("{pct}"),
-            ctx.fonts.eyebrow,
+            ctx.fonts.small_bold,
             t.text,
             true,
         );
-        ctx.c.text(
-            Rect::new(card.left + s(50), card.top + s(9), card.width() - s(58), s(18)),
+        ctx.gdi().text(
+            Rect::new(
+                card.left + hs(60),
+                card.top + hs(11),
+                card.width() - hs(68),
+                hs(20),
+            ),
             label,
             ctx.fonts.body_bold,
             t.text,
             false,
         );
-        ctx.c.text(
-            Rect::new(card.left + s(50), card.top + s(28), card.width() - s(58), s(16)),
+        ctx.gdi().text(
+            Rect::new(
+                card.left + hs(60),
+                card.top + hs(33),
+                card.width() - hs(68),
+                hs(18),
+            ),
             &sub,
             ctx.fonts.small,
             t.muted,
@@ -1083,102 +1552,172 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     let active_stage = ((scan_elapsed / 1.45) as usize).min(stages.len().saturating_sub(1));
     let active_sub = stages.get(active_stage).map_or("", |(_, sub)| *sub);
 
-    let mid_y = area.top + area.height() / 2 - s(10);
-    let orb_cx = area.left + area.width() * 31 / 100;
-    let outer_r = (area.height() / 4).clamp(s(92), s(134)) as f32;
+    let mid_y = area.top + area.height() / 2 - s(8);
+    let outer_r = (area.height() as f32 * 0.27)
+        .min(area.width() as f32 * 0.20)
+        .clamp(s(96) as f32, s(164) as f32);
+    let orb_cx = area.left + area.width() * 29 / 100;
+    let mode_idx = ctx.data.mode.index();
 
-    if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
-    {
-        g.fill_radial_glow(
-            orb_cx as f32,
-            mid_y as f32,
-            outer_r * 1.65,
-            outer_r * 1.5,
-            gdiplus::argb(48, ctx.accent_a),
-            gdiplus::argb(0, ctx.accent_a),
-        );
-        g.draw_orbital_scanner_rings(
-            orb_cx as f32,
-            mid_y as f32,
-            outer_r,
-            ScannerStyle {
-                primary: ctx.accent_a,
-                secondary: ctx.accent_b,
-                elapsed_secs: scan_elapsed,
+    if !t.contrast {
+        // Cached pulsing radial glow sprites behind the orbital scanner.
+        let glow_pulse = 0.5 + 0.5 * (scan_elapsed * 2.0).sin();
+        let gr = (outer_r * 1.9).round() as i32;
+        ctx.orbs.draw_glow_primary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: orb_cx,
+                cy: mid_y,
+                rx: gr,
+                ry: gr,
+                alpha: (66.0 + glow_pulse * 32.0).round() as u8,
             },
         );
+        ctx.orbs.draw_glow_secondary(
+            ctx.gdi().0,
+            mode_idx,
+            GlowBlit {
+                cx: orb_cx + s(10),
+                cy: mid_y + s(8),
+                rx: gr * 78 / 100,
+                ry: gr * 78 / 100,
+                alpha: (46.0 + (1.0 - glow_pulse) * 28.0).round() as u8,
+            },
+        );
+
+        let tip = ctx.gfx().map(|g| {
+            g.draw_orbital_scanner_rings(
+                orb_cx as f32,
+                mid_y as f32,
+                outer_r,
+                ScannerStyle {
+                    primary: ctx.accent_a,
+                    secondary: ctx.accent_b,
+                    elapsed_secs: scan_elapsed,
+                },
+            )
+        });
+        if let Some((tip_x, tip_y)) = tip {
+            let tx = tip_x.round() as i32;
+            let ty = tip_y.round() as i32;
+            let g_r = (outer_r * 0.24).round() as i32;
+            ctx.orbs.draw_glow_primary(
+                ctx.gdi().0,
+                mode_idx,
+                GlowBlit {
+                    cx: tx,
+                    cy: ty,
+                    rx: g_r,
+                    ry: g_r,
+                    alpha: 175,
+                },
+            );
+            ctx.orbs.draw_glow_white(
+                ctx.gdi().0,
+                GlowBlit {
+                    cx: tx,
+                    cy: ty,
+                    rx: g_r * 58 / 100,
+                    ry: g_r * 58 / 100,
+                    alpha: 225,
+                },
+            );
+        }
     }
+
     let bob = if t.motion_enabled {
-        (scan_elapsed * 2.2).sin() * (s(4) as f32)
+        (scan_elapsed * 2.1).sin() * (s(5) as f32)
     } else {
         0.0
     };
-    let orb_size = (outer_r * 1.55).round() as i32;
+    let orb_size = (outer_r * 1.56).round() as i32;
     if !t.contrast {
-        ctx.orbs.draw_hero(
-            ctx.c.0,
-            ctx.data.mode.index(),
+        ctx.orbs.draw_hero_scaled(
+            ctx.gdi().0,
+            mode_idx,
             orb_cx,
             mid_y + bob.round() as i32,
             orb_size,
+            255,
         );
     } else {
-        let r = s(44);
+        let r = s(52);
         let box_r = Rect::new(orb_cx - r, mid_y - r, r * 2, r * 2);
-        ctx.c.glass(box_r, r, t.accent, t.raised, t.surface);
+        ctx.gdi().glass(box_r, r, t.accent, t.raised, t.surface);
     }
 
-    let col_x = area.left + area.width() * 52 / 100;
-    let col_w = (area.right - col_x - s(24)).max(s(220));
-    let card_h = s(48);
+    let col_min_x = (orb_cx - area.left) + outer_r as i32 + s(28);
+    let col_x = area.left + (area.width() * 52 / 100).max(col_min_x);
+    let col_w = (area.right - col_x - s(20)).max(s(220));
+    let card_h = s(52);
     let card_gap = s(10);
     let list_h = stages.len() as i32 * card_h + stages.len().saturating_sub(1) as i32 * card_gap;
-    let block_h = s(64) + list_h + if ctx.data.can_cancel_scan { s(52) } else { 0 };
-    let start_y = area.top + ((area.height() - block_h) / 2).max(s(16));
+    let block_h = s(70) + list_h + if ctx.data.can_cancel_scan { s(54) } else { 0 };
+    let start_y = area.top + ((area.height() - block_h) / 2).max(s(14));
 
-    ctx.c
-        .text(Rect::new(col_x, start_y, col_w, s(34)), title, ctx.fonts.hero, t.text, false);
-    ctx.c.text(
-        Rect::new(col_x, start_y + s(36), col_w, s(20)),
+    ctx.gdi().text(
+        Rect::new(col_x, start_y, col_w, s(40)),
+        title,
+        ctx.fonts.hero,
+        t.text,
+        false,
+    );
+    ctx.gdi().text(
+        Rect::new(col_x, start_y + s(42), col_w, s(20)),
         active_sub,
         ctx.fonts.body,
         t.muted,
         false,
     );
 
-    let cards_top = start_y + s(66);
+    let cards_top = start_y + s(72);
     for (idx, (stage_title, _)) in stages.iter().enumerate() {
         let y = cards_top + idx as i32 * (card_h + card_gap);
         let card = Rect::new(col_x, y, col_w, card_h);
         let done = idx < active_stage;
         let active = idx == active_stage;
         if !t.contrast
-            && let Some(g) = Graphics::from_hdc(ctx.c.0)
+            && let Some(g) = ctx.gfx()
         {
             let (top_c, bot_c, rim_c, hi) = if active {
                 (
-                    gdiplus::argb(235, mix(t.raised, ctx.accent_a, 0.22)),
-                    gdiplus::argb(225, mix(t.surface, ctx.accent_b, 0.14)),
-                    gdiplus::argb(215, mix(t.border, ctx.accent_a, 0.65)),
-                    52_u8,
+                    gdiplus::argb(238, mix(t.raised, ctx.accent_a, 0.24)),
+                    gdiplus::argb(228, mix(t.surface, ctx.accent_b, 0.16)),
+                    gdiplus::argb(225, mix(t.border, ctx.accent_a, 0.70)),
+                    58_u8,
                 )
             } else if done {
                 (
-                    gdiplus::argb(200, mix(t.surface, t.raised, 0.35)),
+                    gdiplus::argb(202, mix(t.surface, t.raised, 0.36)),
                     gdiplus::argb(200, mix(t.surface, t.field, 0.15)),
-                    gdiplus::argb(140, mix(t.border, t.success, 0.4)),
-                    26_u8,
+                    gdiplus::argb(145, mix(t.border, t.success, 0.42)),
+                    28_u8,
                 )
             } else {
                 (
-                    gdiplus::argb(135, t.field),
-                    gdiplus::argb(135, t.field),
-                    gdiplus::argb(85, t.border),
-                    10_u8,
+                    gdiplus::argb(140, t.field),
+                    gdiplus::argb(140, t.field),
+                    gdiplus::argb(88, t.border),
+                    12_u8,
                 )
             };
-            g.glass_card(card, s(12) as f32, top_c, bot_c, rim_c, hi);
+            g.glass_card(card, s(13) as f32, top_c, bot_c, rim_c, hi);
+            // Animated shimmering progress highlight bar along bottom edge of active card.
+            if active && t.motion_enabled {
+                let sweep = (scan_elapsed * 0.9).fract();
+                let seg_w = (card.width() as f32 * 0.36).round() as i32;
+                let max_x = (card.width() - s(16) - seg_w).max(0);
+                let sx = card.left + s(8) + (max_x as f32 * sweep).round() as i32;
+                let bar = Rect::new(sx, card.bottom - s(3), seg_w, s(2).max(2));
+                g.fill_round_rect_gradient(
+                    bar,
+                    1.0,
+                    gdiplus::argb(0, ctx.accent_a),
+                    gdiplus::argb(230, ctx.accent_b),
+                    false,
+                );
+            }
             let dot_x = (card.left + s(20)) as f32;
             let dot_y = (card.top + card_h / 2) as f32;
             let dot_c = if done {
@@ -1188,37 +1727,48 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             } else {
                 t.muted
             };
-            let dot_alpha = if active || done { 240 } else { 110 };
+            let dot_alpha = if active || done { 245 } else { 112 };
             g.fill_circle(dot_x, dot_y, s(5) as f32, gdiplus::argb(dot_alpha, dot_c));
             let bx = (card.right - s(24)) as f32;
             if done {
                 g.draw_check_badge(bx, dot_y, s(9) as f32, t.success, t.background);
             } else if active {
-                let phase = (scan_elapsed * 1.15).fract();
+                let phase = (scan_elapsed * 1.25).fract();
                 g.draw_activity_spinner(bx, dot_y, s(8) as f32, phase, t.text);
             } else {
                 g.draw_dotted_circle(bx, dot_y, s(8) as f32, gdiplus::white_argb(65));
             }
         } else {
-            ctx.c.glass(card, s(12), if active { t.accent } else { t.border }, t.raised, t.surface);
+            ctx.gdi().glass(
+                card,
+                s(13),
+                if active { t.accent } else { t.border },
+                t.raised,
+                t.surface,
+            );
         }
-        ctx.c.text(
+        ctx.gdi().text(
             Rect::new(card.left + s(36), card.top, card.width() - s(80), card_h),
             stage_title,
-            if active { ctx.fonts.body_bold } else { ctx.fonts.body },
+            if active {
+                ctx.fonts.body_bold
+            } else {
+                ctx.fonts.body
+            },
             if active || done { t.text } else { t.muted },
             false,
         );
     }
 
     if ctx.data.can_cancel_scan {
-        let cancel_r = Rect::new(col_x, cards_top + list_h + s(18), s(118), s(34));
+        let cancel_r = Rect::new(col_x, cards_top + list_h + s(18), s(124), s(36));
         draw_glass_pill(
             ctx,
             PillOpts {
                 id: HitId::CancelScan,
                 rect: cancel_r,
                 label: copy::CANCEL_SCAN,
+                icon: BtnIcon::None,
                 active: false,
                 enabled: true,
                 danger: false,
@@ -1231,15 +1781,21 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
 fn paint_workspace_header(ctx: &RenderCtx<'_>, area: Rect, title: &str, subtitle: &str) {
     let s = |v| ctx.s(v);
     if !ctx.theme.contrast {
-        ctx.orbs
-            .draw_header(ctx.c.0, ctx.data.mode.index(), area.left + s(26), area.top + s(28));
+        ctx.orbs.draw_header(
+            ctx.gdi().0,
+            ctx.data.mode.index(),
+            area.left + s(26),
+            area.top + s(28),
+        );
     }
-    let tx = area.left + s(62);
-    let tw = (area.width() - s(70)).max(s(120));
-    let title_r = Rect::new(tx, area.top + s(4), tw, s(30));
-    ctx.c.text(title_r, title, ctx.fonts.title, ctx.theme.text, false);
-    let sub_r = Rect::new(tx, area.top + s(33), tw, s(20));
-    ctx.c.text(sub_r, subtitle, ctx.fonts.body, ctx.theme.muted, false);
+    let tx = area.left + s(64);
+    let tw = (area.width() - s(72)).max(s(120));
+    let title_r = Rect::new(tx, area.top + s(3), tw, s(32));
+    ctx.gdi()
+        .text(title_r, title, ctx.fonts.title, ctx.theme.text, false);
+    let sub_r = Rect::new(tx, area.top + s(34), tw, s(20));
+    ctx.gdi()
+        .text(sub_r, subtitle, ctx.fonts.body, ctx.theme.muted, false);
 }
 
 fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame) {
@@ -1261,47 +1817,39 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
     );
     paint_workspace_header(ctx, area, &title, &sub);
 
-    // Category capsule pills.
+    // Unified recessed segmented control sourced from domain CleanCategory::ALL.
     let bar_y = area.top + s(66);
-    let mut x = area.left;
-    let cats: [Option<CleanCategory>; 6] = [
-        None,
-        Some(CleanCategory::System),
-        Some(CleanCategory::AppCache),
-        Some(CleanCategory::DevCache),
-        Some(CleanCategory::ProjectBuild),
-        Some(CleanCategory::Duplicates),
-    ];
-    for cat in cats {
-        let count = d
-            .clean_items
-            .iter()
-            .filter(|i| cat.is_none_or(|c| i.category == c))
-            .count();
-        let name = cat.map_or(copy::CLEAN_ALL_SHORT, copy::clean_category_short);
-        let label = format!("{name}  {count}");
-        let w = (s(28) + label.len() as i32 * s(7)).clamp(s(66), s(126));
-        let r = Rect::new(x, bar_y, w, s(30));
-        if r.right > area.right {
-            break;
-        }
-        draw_glass_pill(
-            ctx,
-            PillOpts {
-                id: HitId::CleanCat(cat),
-                rect: r,
-                label: &label,
-                active: d.clean_category == cat,
-                enabled: !d.action_busy && d.confirm.is_none(),
-                danger: false,
-            },
-            frame,
-        );
-        x += w + s(8);
-    }
+    let enabled = !d.action_busy && d.confirm.is_none();
+    let labels: Vec<String> = std::iter::once(None)
+        .chain(CleanCategory::ALL.into_iter().map(Some))
+        .map(|cat| {
+            let count = d
+                .clean_items
+                .iter()
+                .filter(|i| cat.is_none_or(|c| i.category == c))
+                .count();
+            let name = cat.map_or(copy::CLEAN_ALL_SHORT, copy::clean_category_short);
+            if count > 0 {
+                format!("{name}  {count}")
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect();
+    let segs: Vec<SegItem<'_>> = std::iter::once(None)
+        .chain(CleanCategory::ALL.into_iter().map(Some))
+        .enumerate()
+        .map(|(i, cat)| SegItem {
+            id: HitId::CleanCat(cat),
+            label: &labels[i],
+            active: d.clean_category == cat,
+            enabled,
+        })
+        .collect();
+    paint_segmented_bar(ctx, area.left, bar_y, area.width(), &segs, frame);
 
-    let list_top = bar_y + s(44);
-    let bottom_h = s(58);
+    let list_top = bar_y + s(48);
+    let bottom_h = s(68);
     let vp_h = (area.bottom - bottom_h - list_top).max(s(80));
     let viewport = Rect::new(area.left, list_top, area.width(), vp_h);
     let row_h = s(60);
@@ -1321,7 +1869,7 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
         });
     }
 
-    let action_rect = Rect::new(area.left, area.bottom - s(46), area.width(), s(42));
+    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -1331,8 +1879,18 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
             primary_danger: d.clean_mode == DeleteMode::Permanent,
         },
         &[
-            (HitId::CleanSelectSafe, copy::SELECT_SAFE, !d.clean_visible.is_empty(), false),
-            (HitId::CleanClearSel, copy::CLEAR_SELECTION, !d.clean_checked.is_empty(), false),
+            (
+                HitId::CleanSelectSafe,
+                copy::SELECT_SAFE,
+                !d.clean_visible.is_empty(),
+                false,
+            ),
+            (
+                HitId::CleanClearSel,
+                copy::CLEAR_SELECTION,
+                !d.clean_checked.is_empty(),
+                false,
+            ),
             (
                 HitId::CleanModeToggle,
                 copy::delete_mode_short(d.clean_mode),
@@ -1340,7 +1898,12 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
                 d.clean_mode == DeleteMode::Permanent,
             ),
             (HitId::CleanDiskTool, copy::DISK_CLEANUP, true, false),
-            (HitId::CleanExplore, copy::SHOW_IN_EXPLORER, d.clean_selected_row.is_some(), false),
+            (
+                HitId::CleanExplore,
+                copy::SHOW_IN_EXPLORER,
+                d.clean_selected_row.is_some(),
+                false,
+            ),
         ],
         frame,
     );
@@ -1360,81 +1923,79 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
         copy::apps_header_title(d.apps.len())
     };
     let sub = if d.app_reviewing {
-        format!("{} checked  •  Choose which leftovers to remove", d.app_review_checked.len())
+        format!(
+            "{} checked  •  Choose which leftovers to remove",
+            d.app_review_checked.len()
+        )
     } else {
         copy::apps_header_sub(selected_app, size_rep)
     };
     paint_workspace_header(ctx, area, &title, &sub);
 
-    // Filter + sort + native search pill row.
+    // Unified filter segmented control + Sort button + Spotlight-style Search box.
     let bar_y = area.top + s(66);
     if !d.app_reviewing {
-        let mut x = area.left;
-        for f in [Filter::All, Filter::Desktop, Filter::Store] {
-            let count = d.apps.iter().filter(|a| f.includes(a)).count();
-            let label = format!("{}  {count}", f.label());
-            let w = (s(30) + label.len() as i32 * s(7)).clamp(s(66), s(112));
-            draw_glass_pill(
-                ctx,
-                PillOpts {
-                    id: HitId::AppFilter(f),
-                    rect: Rect::new(x, bar_y, w, s(30)),
-                    label: &label,
-                    active: d.app_filter == f,
-                    enabled: !d.action_busy && d.confirm.is_none(),
-                    danger: false,
-                },
-                frame,
-            );
-            x += w + s(8);
-        }
+        let enabled = !d.action_busy && d.confirm.is_none();
+        let filters = [Filter::All, Filter::Desktop, Filter::Store];
+        let labels: Vec<String> = filters
+            .iter()
+            .map(|f| {
+                let count = d.apps.iter().filter(|a| f.includes(a)).count();
+                if count > 0 {
+                    format!("{}  {count}", f.label())
+                } else {
+                    f.label().to_owned()
+                }
+            })
+            .collect();
+        let segs: Vec<SegItem<'_>> = filters
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| SegItem {
+                id: HitId::AppFilter(f),
+                label: &labels[i],
+                active: d.app_filter == f,
+                enabled,
+            })
+            .collect();
+        let seg_end = paint_segmented_bar(ctx, area.left, bar_y, s(320), &segs, frame);
+        let sort_x = seg_end + s(10);
+        let sort_w = s(92);
         draw_glass_pill(
             ctx,
             PillOpts {
                 id: HitId::AppSort,
-                rect: Rect::new(x, bar_y, s(96), s(30)),
-                label: if d.app_sort_size { copy::SORT_SIZE } else { copy::SORT_NAME },
+                rect: Rect::new(sort_x, bar_y, sort_w, s(36)),
+                label: if d.app_sort_size {
+                    copy::SORT_SIZE
+                } else {
+                    copy::SORT_NAME
+                },
+                icon: BtnIcon::None,
                 active: d.app_sort_size,
-                enabled: !d.action_busy && d.confirm.is_none(),
+                enabled,
                 danger: false,
             },
             frame,
         );
-        // Frosted search pill hosting native Edit control on the right.
-        let search_w = s(228).min((area.right - x - s(110)).max(s(140)));
-        let search_pill = Rect::new(area.right - search_w, bar_y - s(1), search_w, s(32));
-        paint_input_frame(ctx, search_pill);
-        let clear_w = if d.search_query.is_empty() { 0 } else { s(44) };
-        frame.search_rect = Some(Rect::new(
-            search_pill.left + s(12),
-            search_pill.top + s(6),
-            (search_pill.width() - s(24) - clear_w).max(s(40)),
-            s(20),
-        ));
-        if clear_w > 0 {
-            let clr_r = Rect::new(
-                search_pill.right - clear_w - s(4),
-                search_pill.top + s(4),
-                clear_w,
-                s(24),
-            );
-            draw_glass_pill(
-                ctx,
-                PillOpts {
-                    id: HitId::AppClearSearch,
-                    rect: clr_r,
-                    label: copy::CLEAR_SEARCH,
-                    active: false,
-                    enabled: true,
-                    danger: false,
-                },
-                frame,
-            );
+        let search_w = s(248).min((area.right - (sort_x + sort_w + s(12))).max(s(148)));
+        let search_rect = Rect::new(area.right - search_w, bar_y, search_w, s(36));
+        let (edit_rect, clear_rect) = paint_search_box(
+            ctx,
+            SearchBoxOpts {
+                rect: search_rect,
+                focused: d.search_focused,
+                show_clear: !d.search_query.is_empty(),
+            },
+        );
+        frame.search_rect = Some(edit_rect);
+        if let Some(clr) = clear_rect {
+            frame.push(HitId::AppClearSearch, clr, true);
         }
     }
 
-    let list_top = bar_y + s(44);
-    let bottom_h = s(58);
+    let list_top = bar_y + s(48);
+    let bottom_h = s(68);
     let vp_h = (area.bottom - bottom_h - list_top).max(s(80));
     let viewport = Rect::new(area.left, list_top, area.width(), vp_h);
     if d.app_reviewing {
@@ -1451,10 +2012,22 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
                 let checked = d.app_review_checked.contains(&row_idx);
                 let bytes = (cand.kind() != Kind::RegistrySettings).then(|| cand.bytes());
                 let loc = cand.location();
-                paint_leftover_row(ctx, row_idx, cand.kind(), &loc, bytes, true, checked, rect, fr);
+                paint_leftover_row(
+                    ctx,
+                    LeftoverRowOpts {
+                        idx: row_idx,
+                        kind: cand.kind(),
+                        location: &loc,
+                        bytes,
+                        show_check: true,
+                        checked,
+                    },
+                    rect,
+                    fr,
+                );
             });
         }
-        let action_rect = Rect::new(area.left, area.bottom - s(46), area.width(), s(42));
+        let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
         paint_action_bar(
             ctx,
             ActionBarOpts {
@@ -1486,8 +2059,19 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             paint_virtual_list(ctx, geom, frame, |row_idx, rect, fr| {
                 let item = &d.app_preview_items[row_idx];
                 let bytes = (item.kind != Kind::RegistrySettings).then_some(item.bytes);
-                let loc = &item.location;
-                paint_leftover_row(ctx, row_idx, item.kind, loc, bytes, false, false, rect, fr);
+                paint_leftover_row(
+                    ctx,
+                    LeftoverRowOpts {
+                        idx: row_idx,
+                        kind: item.kind,
+                        location: &item.location,
+                        bytes,
+                        show_check: false,
+                        checked: false,
+                    },
+                    rect,
+                    fr,
+                );
             });
         }
     } else if d.apps_filtered.is_empty() {
@@ -1515,7 +2099,7 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     } else {
         copy::PREVIEW_TOGGLE
     };
-    let action_rect = Rect::new(area.left, area.bottom - s(46), area.width(), s(42));
+    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -1524,7 +2108,12 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             primary_enabled: selected_app.is_some(),
             primary_danger: true,
         },
-        &[(HitId::AppTogglePreview, toggle_lbl, selected_app.is_some(), false)],
+        &[(
+            HitId::AppTogglePreview,
+            toggle_lbl,
+            selected_app.is_some(),
+            false,
+        )],
         frame,
     );
 }
@@ -1554,72 +2143,67 @@ fn paint_disk_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     );
 
     let bar_y = area.top + s(66);
-    let mut x = area.left;
+    let enabled = !d.action_busy && d.confirm.is_none();
     draw_glass_pill(
         ctx,
         PillOpts {
             id: HitId::DiskUp,
-            rect: Rect::new(x, bar_y, s(58), s(30)),
+            rect: Rect::new(area.left, bar_y, s(66), s(36)),
             label: copy::UP_FOLDER,
+            icon: BtnIcon::ChevronUp,
             active: false,
-            enabled: snap.root.parent().is_some() && !d.action_busy && d.confirm.is_none(),
+            enabled: snap.root.parent().is_some() && enabled,
             danger: false,
         },
         frame,
     );
-    x += s(66);
-    draw_glass_pill(
-        ctx,
-        PillOpts {
+    let view_segs = [
+        SegItem {
             id: HitId::DiskViewFolders,
-            rect: Rect::new(x, bar_y, s(86), s(30)),
             label: copy::VIEW_FOLDERS,
             active: !d.showing_files,
-            enabled: !d.action_busy && d.confirm.is_none(),
-            danger: false,
+            enabled,
         },
-        frame,
-    );
-    x += s(94);
-    draw_glass_pill(
-        ctx,
-        PillOpts {
+        SegItem {
             id: HitId::DiskViewFiles,
-            rect: Rect::new(x, bar_y, s(96), s(30)),
             label: copy::VIEW_FILES,
             active: d.showing_files,
-            enabled: !d.action_busy && d.confirm.is_none(),
-            danger: false,
+            enabled,
         },
-        frame,
-    );
-    x += s(108);
-    for (idx, dr) in d.drives.iter().enumerate().take(4) {
-        let w = s(52);
-        if x + w > area.right {
-            break;
-        }
-        draw_glass_pill(
-            ctx,
-            PillOpts {
+    ];
+    let after_views = paint_segmented_bar(ctx, area.left + s(76), bar_y, s(210), &view_segs, frame);
+    if !d.drives.is_empty() {
+        let drive_labels: Vec<String> = d
+            .drives
+            .iter()
+            .take(4)
+            .map(|dr| format!("{}:", dr.letter))
+            .collect();
+        let drive_segs: Vec<SegItem<'_>> = drive_labels
+            .iter()
+            .enumerate()
+            .map(|(idx, lbl)| SegItem {
                 id: HitId::DiskDrive(idx),
-                rect: Rect::new(x, bar_y, w, s(30)),
-                label: &format!("{}:", dr.letter),
+                label: lbl,
                 active: d.selected_drive == idx,
-                enabled: !d.action_busy && d.confirm.is_none(),
-                danger: false,
-            },
-            frame,
-        );
-        x += w + s(6);
+                enabled,
+            })
+            .collect();
+        let avail = (area.right - after_views - s(10)).max(s(60));
+        paint_segmented_bar(ctx, after_views + s(10), bar_y, avail, &drive_segs, frame);
     }
 
-    let list_top = bar_y + s(44);
-    let bottom_h = s(58);
+    let list_top = bar_y + s(48);
+    let bottom_h = s(68);
     let vp_h = (area.bottom - bottom_h - list_top).max(s(80));
     let viewport = Rect::new(area.left, list_top, area.width(), vp_h);
     if rows.is_empty() {
-        paint_empty_viewport(ctx, viewport, copy::ANALYZER_NONE_TITLE, copy::ANALYZER_NONE_HELP);
+        paint_empty_viewport(
+            ctx,
+            viewport,
+            copy::ANALYZER_NONE_TITLE,
+            copy::ANALYZER_NONE_HELP,
+        );
     } else {
         let geom = ScrollGeom {
             viewport,
@@ -1635,7 +2219,7 @@ fn paint_disk_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
 
     let sel = d.disk_selected_row.and_then(|i| rows.get(i));
     let can_recycle = sel.is_some_and(|e| e.protection == PathProtection::Deletable);
-    let action_rect = Rect::new(area.left, area.bottom - s(46), area.width(), s(42));
+    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -1667,71 +2251,77 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
     );
 
     let bar_y = area.top + s(66);
-    let mut x = area.left;
-    let cats: [Option<RepairCategory>; 5] = [
-        None,
-        Some(RepairCategory::Runtimes),
-        Some(RepairCategory::DirectX),
-        Some(RepairCategory::SystemDlls),
-        Some(RepairCategory::AppScan),
-    ];
-    for cat in cats {
-        let count = d
-            .repair_items
-            .iter()
-            .filter(|i| cat.is_none_or(|c| i.category == c))
-            .count();
-        let name = cat.map_or(copy::ALL, copy::repair_category_short);
-        let label = format!("{name}  {count}");
-        let w = (s(26) + label.len() as i32 * s(7)).clamp(s(62), s(118));
-        if x + w > area.right - s(225) {
-            break;
-        }
-        draw_glass_pill(
-            ctx,
-            PillOpts {
-                id: HitId::RepairCat(cat),
-                rect: Rect::new(x, bar_y, w, s(30)),
-                label: &label,
-                active: d.repair_category == cat,
-                enabled: !d.action_busy && d.confirm.is_none(),
-                danger: false,
-            },
-            frame,
-        );
-        x += w + s(6);
-    }
+    let enabled = !d.action_busy && d.confirm.is_none();
+    let find_w = s(58);
+    let dll_w = s(192);
+    let right_group_w = dll_w + s(8) + find_w;
+    let max_seg_w = (area.width() - right_group_w - s(12)).max(s(120));
 
-    // Native DLL lookup input inside frosted pill on the right.
-    let dll_w = s(220);
-    let dll_pill = Rect::new(area.right - dll_w, bar_y - s(1), dll_w, s(32));
-    paint_input_frame(ctx, dll_pill);
-    let find_w = s(50);
-    frame.dll_rect = Some(Rect::new(
-        dll_pill.left + s(12),
-        dll_pill.top + s(6),
-        (dll_pill.width() - s(22) - find_w).max(s(40)),
-        s(20),
-    ));
+    let labels: Vec<String> = std::iter::once(None)
+        .chain(RepairCategory::ALL.into_iter().map(Some))
+        .map(|cat| {
+            let count = d
+                .repair_items
+                .iter()
+                .filter(|i| cat.is_none_or(|c| i.category == c))
+                .count();
+            let name = cat.map_or(copy::ALL, copy::repair_category_short);
+            if count > 0 {
+                format!("{name}  {count}")
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect();
+    let segs: Vec<SegItem<'_>> = std::iter::once(None)
+        .chain(RepairCategory::ALL.into_iter().map(Some))
+        .enumerate()
+        .map(|(i, cat)| SegItem {
+            id: HitId::RepairCat(cat),
+            label: &labels[i],
+            active: d.repair_category == cat,
+            enabled,
+        })
+        .collect();
+    paint_segmented_bar(ctx, area.left, bar_y, max_seg_w, &segs, frame);
+
+    // Separate Spotlight DLL lookup box + dedicated Find button (zero overlap/clipping).
+    let find_rect = Rect::new(area.right - find_w, bar_y, find_w, s(36));
+    let dll_rect = Rect::new(find_rect.left - s(8) - dll_w, bar_y, dll_w, s(36));
+    let (edit_rect, _) = paint_search_box(
+        ctx,
+        SearchBoxOpts {
+            rect: dll_rect,
+            focused: d.dll_focused,
+            show_clear: false,
+        },
+    );
+    frame.dll_rect = Some(edit_rect);
     draw_glass_pill(
         ctx,
         PillOpts {
             id: HitId::RepairFindDll,
-            rect: Rect::new(dll_pill.right - find_w - s(4), dll_pill.top + s(4), find_w, s(24)),
+            rect: find_rect,
             label: copy::REPAIR_FIND_DLL,
+            icon: BtnIcon::None,
             active: false,
-            enabled: !d.action_busy && d.confirm.is_none(),
+            enabled,
             danger: false,
         },
         frame,
     );
 
-    let list_top = bar_y + s(44);
-    let bottom_h = s(58);
+    let list_top = bar_y + s(48);
+    let bottom_h = s(68);
     let vp_h = (area.bottom - bottom_h - list_top).max(s(80));
     let viewport = Rect::new(area.left, list_top, area.width(), vp_h);
     if d.repair_visible.is_empty() {
-        paint_empty_viewport(ctx, viewport, copy::REPAIR_HEALTHY_TITLE, copy::REPAIR_HEALTHY_HELP);
+        paint_empty_viewport(
+            ctx,
+            viewport,
+            copy::REPAIR_HEALTHY_TITLE,
+            copy::REPAIR_HEALTHY_HELP,
+        );
     } else {
         let geom = ScrollGeom {
             viewport,
@@ -1746,7 +2336,7 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
         });
     }
 
-    let action_rect = Rect::new(area.left, area.bottom - s(46), area.width(), s(42));
+    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -1756,8 +2346,18 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
             primary_danger: false,
         },
         &[
-            (HitId::RepairSelectAll, copy::SELECT_MISSING, !d.repair_visible.is_empty(), false),
-            (HitId::RepairClearSel, copy::CLEAR_SELECTION, !d.repair_checked.is_empty(), false),
+            (
+                HitId::RepairSelectAll,
+                copy::SELECT_MISSING,
+                !d.repair_visible.is_empty(),
+                false,
+            ),
+            (
+                HitId::RepairClearSel,
+                copy::CLEAR_SELECTION,
+                !d.repair_checked.is_empty(),
+                false,
+            ),
             (HitId::RepairCheckExe, copy::CHECK_EXE_DLLS, true, false),
             (HitId::RepairScanFolder, copy::SCAN_FOLDER, true, false),
             (HitId::RepairSfc, copy::VERIFY_WINDOWS_SFC, true, false),
@@ -1766,38 +2366,245 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
     );
 }
 
-fn paint_input_frame(ctx: &RenderCtx<'_>, rect: Rect) {
+/// Spotlight/Linear-style frosted search bar with vector magnifying glass,
+/// illuminated focus ring, and optional non-overlapping circular clear icon button.
+/// Returns `(edit_rect, clear_button_rect)`.
+fn paint_search_box(ctx: &RenderCtx<'_>, opts: SearchBoxOpts) -> (Rect, Option<Rect>) {
     let s = |v| ctx.s(v);
-    if !ctx.theme.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
+    let t = ctx.theme;
+    let r = opts.rect;
+    let radius = s(10) as f32;
+    let clear_rect = opts.show_clear.then(|| {
+        let sz = s(22);
+        Rect::new(r.right - sz - s(7), r.top + (r.height() - sz) / 2, sz, sz)
+    });
+
+    if !t.contrast {
+        if opts.focused {
+            let (cx, cy) = r.center();
+            ctx.orbs.draw_glow_primary(
+                ctx.gdi().0,
+                ctx.data.mode.index(),
+                GlowBlit {
+                    cx,
+                    cy,
+                    rx: (r.width() as f32 * 0.54).round() as i32,
+                    ry: (r.height() as f32 * 0.85).round() as i32,
+                    alpha: 56,
+                },
+            );
+        }
+        if let Some(g) = ctx.gfx() {
+            let rim = if opts.focused {
+                gdiplus::argb(220, ctx.accent_a)
+            } else {
+                gdiplus::white_argb(28)
+            };
+            let stroke_w = if opts.focused { 1.4 } else { 1.0 };
+            g.fill_round_rect(r, radius, gdiplus::argb(255, t.field));
+            let stroke_r = Rect::new(r.left, r.top, r.width() - 1, r.height() - 1);
+            g.stroke_round_rect(stroke_r, radius, rim, stroke_w);
+            let icon_color = if opts.focused {
+                gdiplus::argb(245, ctx.accent_a)
+            } else {
+                gdiplus::argb(185, t.muted)
+            };
+            g.draw_search_icon(
+                (r.left + s(16)) as f32,
+                (r.top + r.height() / 2) as f32,
+                s(6) as f32,
+                icon_color,
+            );
+            if let Some(clr) = clear_rect {
+                let hov = ctx.hover(HitId::AppClearSearch);
+                let bg_a = (26.0 + hov * 36.0).round() as u8;
+                g.fill_circle(
+                    (clr.left + clr.width() / 2) as f32,
+                    (clr.top + clr.height() / 2) as f32,
+                    clr.width() as f32 * 0.5,
+                    gdiplus::white_argb(bg_a),
+                );
+                let x_c = mix(t.muted, t.text, 0.3 + hov * 0.7);
+                g.draw_close_icon(
+                    (clr.left + clr.width() / 2) as f32,
+                    (clr.top + clr.height() / 2) as f32,
+                    s(4) as f32,
+                    gdiplus::argb(240, x_c),
+                );
+            }
+        }
+    } else {
+        ctx.gdi().glass(
+            r,
+            s(10),
+            if opts.focused { t.accent } else { t.border },
+            t.field,
+            t.field,
+        );
+        if let Some(clr) = clear_rect {
+            ctx.gdi().text(clr, "×", ctx.fonts.small_bold, t.text, true);
+        }
+    }
+
+    let right_pad = if clear_rect.is_some() { s(36) } else { s(12) };
+    let edit_h = s(19);
+    let edit_rect = Rect::new(
+        r.left + s(32),
+        r.top + (r.height() - edit_h) / 2,
+        (r.width() - s(32) - right_pad).max(s(40)),
+        edit_h,
+    );
+    (edit_rect, clear_rect)
+}
+
+/// Apple-style recessed segmented control track hosting mutually-exclusive filter tabs.
+/// Returns the right X edge of the rendered track.
+fn paint_segmented_bar(
+    ctx: &RenderCtx<'_>,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    items: &[SegItem<'_>],
+    frame: &mut SceneFrame,
+) -> i32 {
+    let s = |v| ctx.s(v);
+    let t = ctx.theme;
+    let h = s(36);
+    let pad = s(4);
+    let gap = s(2);
+
+    let mut widths: Vec<i32> = items
+        .iter()
+        .map(|it| (s(22) + it.label.chars().count() as i32 * s(6)).clamp(s(40), s(126)))
+        .collect();
+    let natural: i32 =
+        pad * 2 + widths.iter().sum::<i32>() + gap * widths.len().saturating_sub(1) as i32;
+    if natural > max_w && !widths.is_empty() {
+        let avail = (max_w - pad * 2 - gap * widths.len().saturating_sub(1) as i32)
+            .max(widths.len() as i32 * s(28));
+        let sum: i32 = widths.iter().sum();
+        let scale = avail as f32 / sum.max(1) as f32;
+        for w in &mut widths {
+            *w = ((*w as f32 * scale).floor() as i32).max(s(28));
+        }
+    }
+    let total_w =
+        (pad * 2 + widths.iter().sum::<i32>() + gap * widths.len().saturating_sub(1) as i32)
+            .min(max_w.max(s(40)));
+    let track = Rect::new(x, y, total_w, h);
+
+    if !t.contrast
+        && let Some(g) = ctx.gfx()
     {
-        g.draw_capsule_pill(
-            rect,
-            gdiplus::argb(245, ctx.theme.field),
-            gdiplus::argb(245, ctx.theme.field),
-            gdiplus::argb(165, ctx.theme.border),
-            24,
+        g.glass_card(
+            track,
+            s(10) as f32,
+            gdiplus::argb(176, t.field),
+            gdiplus::argb(192, mix(t.field, t.background, 0.25)),
+            gdiplus::white_argb(20),
+            16,
         );
     } else {
-        ctx.c.glass(rect, s(16), ctx.theme.border, ctx.theme.field, ctx.theme.field);
+        ctx.gdi().glass(track, s(10), t.border, t.field, t.field);
     }
+
+    let mut sx = x + pad;
+    let seg_h = h - pad * 2;
+    for (it, seg_w) in items.iter().zip(widths.iter().copied()) {
+        if sx + seg_w > track.right - pad + 1 {
+            break;
+        }
+        let sr = Rect::new(sx, y + pad, seg_w, seg_h);
+        frame.push(it.id, sr, it.enabled);
+        let hov = if it.enabled { ctx.hover(it.id) } else { 0.0 };
+
+        if !t.contrast
+            && let Some(g) = ctx.gfx()
+        {
+            if it.active {
+                g.glass_card(
+                    sr,
+                    s(7) as f32,
+                    gdiplus::argb(232, mix(t.raised, ctx.accent_a, 0.28)),
+                    gdiplus::argb(222, mix(t.surface, ctx.accent_b, 0.16)),
+                    gdiplus::white_argb(38),
+                    36,
+                );
+            } else if hov > 0.02 {
+                g.fill_round_rect(
+                    sr,
+                    s(7) as f32,
+                    gdiplus::white_argb((hov * 18.0).round() as u8),
+                );
+            }
+            if ctx.is_focused(it.id) {
+                g.stroke_round_rect(sr, s(7) as f32, gdiplus::argb(210, ctx.accent_a), 1.3);
+            }
+        } else if it.active {
+            ctx.gdi().glass(sr, s(7), ctx.accent_a, t.raised, t.surface);
+        }
+
+        let ink = if !it.enabled {
+            mix(t.muted, t.background, 0.28)
+        } else if it.active {
+            t.text
+        } else {
+            mix(t.muted, t.text, hov * 0.65)
+        };
+        ctx.gdi().text(
+            sr,
+            it.label,
+            if it.active {
+                ctx.fonts.small_bold
+            } else {
+                ctx.fonts.small
+            },
+            ink,
+            true,
+        );
+        sx += seg_w + gap;
+    }
+
+    track.right
 }
 
 fn paint_empty_viewport(ctx: &RenderCtx<'_>, viewport: Rect, title: &str, subtitle: &str) {
     let s = |v| ctx.s(v);
     let (cx, cy) = viewport.center();
     if !ctx.theme.contrast {
-        ctx.orbs.draw_header(ctx.c.0, ctx.data.mode.index(), cx, cy - s(42));
+        ctx.orbs.draw_glow_primary(
+            ctx.gdi().0,
+            ctx.data.mode.index(),
+            GlowBlit {
+                cx,
+                cy: cy - s(44),
+                rx: s(74),
+                ry: s(64),
+                alpha: 54,
+            },
+        );
+        ctx.orbs
+            .draw_header(ctx.gdi().0, ctx.data.mode.index(), cx, cy - s(44));
     }
-    ctx.c.text(
-        Rect::new(viewport.left + s(20), cy - s(2), viewport.width() - s(40), s(28)),
+    ctx.gdi().text(
+        Rect::new(
+            viewport.left + s(20),
+            cy - s(2),
+            viewport.width() - s(40),
+            s(28),
+        ),
         title,
         ctx.fonts.heading,
         ctx.theme.text,
         true,
     );
-    ctx.c.text_wrap_center(
-        Rect::new(viewport.left + s(40), cy + s(28), viewport.width() - s(80), s(38)),
+    ctx.gdi().text_wrap_center(
+        Rect::new(
+            viewport.left + s(40),
+            cy + s(28),
+            viewport.width() - s(80),
+            s(38),
+        ),
         subtitle,
         ctx.fonts.body,
         ctx.theme.muted,
@@ -1826,13 +2633,15 @@ fn paint_virtual_list(
     let visible_n = (geom.viewport.height() / geom.row_h + 2) as usize;
     let last = (first + visible_n).min(geom.count);
 
+    let enter_y = ((1.0 - ctx.anim.view_reveal()) * s(12) as f32).round() as i32;
     {
-        let _clip = ctx.c.begin_clip(geom.viewport);
+        let _clip = ctx.begin_dual_clip(geom.viewport);
         for idx in first..last {
-            let y = geom.viewport.top + idx as i32 * geom.row_h - scroll_y.round() as i32;
+            let y = geom.viewport.top + enter_y + idx as i32 * geom.row_h - scroll_y.round() as i32;
             let row_rect = Rect::new(geom.viewport.left, y, row_w, geom.row_h - s(6));
             draw_row(idx, row_rect, frame);
         }
+        ctx.flush_all();
     }
 
     if needs_scroll {
@@ -1843,65 +2652,97 @@ fn paint_virtual_list(
             geom.viewport.height() - s(8),
         );
         let ratio = (geom.viewport.height() as f32 / content_h as f32).clamp(0.08, 1.0);
-        let thumb_h = (track.height() as f32 * ratio).round().max(s(28)) as i32;
+        let thumb_h = (track.height() as f32 * ratio).round().max(s(28) as f32) as i32;
         let travel = (track.height() - thumb_h).max(0);
-        let pos = if max_scroll > 0.0 { scroll_y / max_scroll } else { 0.0 };
+        let pos = if max_scroll > 0.0 {
+            scroll_y / max_scroll
+        } else {
+            0.0
+        };
         let thumb_y = track.top + (travel as f32 * pos).round() as i32;
-        let thumb = Rect::new(track.left, thumb_y, track.width(), thumb_h);
+        let hov = ctx.hover(HitId::ScrollbarThumb);
+        let thumb_w = s(5) + (hov * s(3) as f32).round() as i32;
+        let thumb = Rect::new(track.right - thumb_w, thumb_y, thumb_w, thumb_h);
         frame.scrollbar_track = track;
         frame.scrollbar_thumb = thumb;
         frame.push(HitId::ScrollbarTrack, track.inset(-s(4)), true);
         frame.push(HitId::ScrollbarThumb, thumb.inset(-s(4)), true);
 
-        let hov = ctx.hover(HitId::ScrollbarThumb);
-        let thumb_color = mix(ctx.theme.border, ctx.accent_a, 0.25 + hov * 0.6);
-        ctx.c.round(track, s(3), mix(ctx.theme.background, ctx.theme.border, 0.28));
-        ctx.c.round(thumb, s(3), thumb_color);
+        let thumb_color = mix(ctx.theme.border, ctx.accent_a, 0.28 + hov * 0.62);
+        if !ctx.theme.contrast
+            && let Some(g) = ctx.gfx()
+        {
+            g.fill_round_rect(track, s(3) as f32, gdiplus::white_argb(16));
+            g.fill_round_rect(
+                thumb,
+                thumb_w as f32 * 0.5,
+                gdiplus::argb((195.0 + hov * 60.0).round() as u8, thumb_color),
+            );
+        } else {
+            ctx.gdi().round(
+                track,
+                s(3),
+                mix(ctx.theme.background, ctx.theme.border, 0.28),
+            );
+            ctx.gdi().round(thumb, thumb_w / 2, thumb_color);
+        }
     }
 }
 
-fn paint_row_shell(
-    ctx: &RenderCtx<'_>,
-    id: HitId,
-    rect: Rect,
-    active: bool,
-    selected: bool,
-) {
+fn paint_row_shell(ctx: &RenderCtx<'_>, id: HitId, rect: Rect, active: bool, selected: bool) {
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let hov = ctx.hover(id);
     if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
+        && let Some(g) = ctx.gfx()
     {
         let top_c = if selected {
-            gdiplus::argb(232, mix(t.raised, ctx.accent_a, 0.18 + hov * 0.08))
+            gdiplus::argb(228, mix(t.raised, ctx.accent_a, 0.18 + hov * 0.08))
         } else {
             gdiplus::argb(
-                (170.0 + hov * 45.0).round() as u8,
-                mix(t.surface, t.raised, 0.36 + hov * 0.44),
+                (166.0 + hov * 48.0).round() as u8,
+                mix(t.surface, t.raised, 0.32 + hov * 0.46),
             )
         };
         let bot_c = if selected {
-            gdiplus::argb(222, mix(t.surface, ctx.accent_b, 0.10))
+            gdiplus::argb(218, mix(t.surface, ctx.accent_b, 0.10))
         } else {
             gdiplus::argb(
-                (165.0 + hov * 40.0).round() as u8,
-                mix(t.surface, t.field, 0.16),
+                (160.0 + hov * 42.0).round() as u8,
+                mix(t.surface, t.field, 0.18),
             )
         };
         let rim = if active || selected {
-            gdiplus::argb(195, mix(t.border, ctx.accent_a, 0.62))
+            gdiplus::argb(168, mix(t.border, ctx.accent_a, 0.62))
         } else {
-            let alpha = (95.0 + hov * 65.0).round() as u8;
-            gdiplus::argb(alpha, mix(t.border, ctx.accent_a, hov * 0.35))
+            gdiplus::white_argb((18.0 + hov * 20.0).round() as u8)
         };
         let hi = if selected || hov > 0.2 { 38 } else { 20 };
         g.glass_card(rect, s(12) as f32, top_c, bot_c, rim, hi);
+        if selected {
+            let ind = Rect::new(
+                rect.left + s(3),
+                rect.top + s(12),
+                s(3).max(3),
+                (rect.height() - s(24)).max(s(12)),
+            );
+            g.fill_round_rect_gradient(
+                ind,
+                2.0,
+                gdiplus::argb(255, ctx.accent_a),
+                gdiplus::argb(255, ctx.accent_b),
+                true,
+            );
+        }
     } else {
-        ctx.c.glass(
+        ctx.gdi().glass(
             rect,
             s(12),
-            if selected || active { t.accent } else { t.border },
+            if selected || active {
+                t.accent
+            } else {
+                t.border
+            },
             if selected { t.raised } else { t.surface },
             t.surface,
         );
@@ -1912,7 +2753,7 @@ fn paint_checkbox(ctx: &RenderCtx<'_>, rect: Rect, checked: bool, hov: f32) {
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
+        && let Some(g) = ctx.gfx()
     {
         if checked {
             g.fill_round_rect_gradient(
@@ -1943,7 +2784,7 @@ fn paint_checkbox(ctx: &RenderCtx<'_>, rect: Rect, checked: bool, hov: f32) {
             );
         }
     } else {
-        ctx.c.glass(
+        ctx.gdi().glass(
             rect,
             s(5),
             if checked { t.accent } else { t.border },
@@ -1957,8 +2798,21 @@ fn paint_tag_pill(ctx: &RenderCtx<'_>, rect: Rect, label: &str, color: Color) {
     let s = |v| ctx.s(v);
     let bg = mix(ctx.theme.surface, color, 0.20);
     let rim = mix(ctx.theme.surface, color, 0.55);
-    ctx.c.glass(rect, s(10), rim, bg, bg);
-    ctx.c.text(rect, label, ctx.fonts.eyebrow, color, true);
+    if !ctx.theme.contrast
+        && let Some(g) = ctx.gfx()
+    {
+        g.glass_card(
+            rect,
+            s(10) as f32,
+            gdiplus::argb(235, bg),
+            gdiplus::argb(235, bg),
+            gdiplus::argb(210, rim),
+            18,
+        );
+    } else {
+        ctx.gdi().glass(rect, s(10), rim, bg, bg);
+    }
+    ctx.gdi().text(rect, label, ctx.fonts.eyebrow, color, true);
 }
 
 fn paint_clean_row(
@@ -1975,7 +2829,12 @@ fn paint_clean_row(
     let enabled = !ctx.data.action_busy && ctx.data.confirm.is_none();
     let row_id = HitId::Row(idx);
     let chk_id = HitId::RowCheck(idx);
-    let cb = Rect::new(rect.left + s(14), rect.top + (rect.height() - s(18)) / 2, s(18), s(18));
+    let cb = Rect::new(
+        rect.left + s(14),
+        rect.top + (rect.height() - s(18)) / 2,
+        s(18),
+        s(18),
+    );
     frame.push(row_id, rect, enabled);
     frame.push(chk_id, cb.inset(-s(6)), enabled);
 
@@ -1987,9 +2846,11 @@ fn paint_clean_row(
     let tx = cb.right + s(12);
     let tw = (rect.right - s(16) - size_w - pill_w - s(20) - tx).max(s(80));
     let title_r = Rect::new(tx, rect.top + s(8), tw, s(20));
-    ctx.c.text(title_r, &item.title, ctx.fonts.body_bold, t.text, false);
+    ctx.gdi()
+        .text(title_r, &item.title, ctx.fonts.body_bold, t.text, false);
     let path_r = Rect::new(tx, rect.top + s(28), tw, s(16));
-    ctx.c.path_text(path_r, &item.path_display, ctx.fonts.small, t.muted);
+    ctx.gdi()
+        .path_text(path_r, &item.path_display, ctx.fonts.small, t.muted);
 
     let tag_c = match item.safety {
         SafetyLevel::Safe => t.success,
@@ -2014,7 +2875,12 @@ fn paint_clean_row(
         size_w,
         s(20),
     );
-    ctx.c.text_right(sz_r, &copy::format_bytes(item.bytes), ctx.fonts.body_bold, t.text);
+    ctx.gdi().text_right(
+        sz_r,
+        &copy::format_bytes(item.bytes),
+        ctx.fonts.body_bold,
+        t.text,
+    );
 }
 
 fn paint_app_row(
@@ -2043,29 +2909,38 @@ fn paint_app_row(
             _ => ctx.data.fallback_app,
         });
     if let Some(ic) = icon {
-        icons::draw(ic.raw(), ctx.c.0, icon_rect.left, icon_rect.top, s(32));
+        icons::draw(ic.raw(), ctx.gdi().0, icon_rect.left, icon_rect.top, s(32));
     } else {
-        ctx.c.glass(icon_rect, s(8), t.border, t.raised, t.surface);
+        ctx.gdi()
+            .glass(icon_rect, s(8), t.border, t.raised, t.surface);
         let init: String = app
             .name
             .chars()
             .find(|c| c.is_alphanumeric())
             .map(|c| c.to_uppercase().collect())
             .unwrap_or_else(|| "A".to_owned());
-        ctx.c.text(icon_rect, &init, ctx.fonts.heading, ctx.accent_a, true);
+        ctx.gdi()
+            .text(icon_rect, &init, ctx.fonts.heading, ctx.accent_a, true);
     }
 
     let size_w = s(92);
     let tx = icon_rect.right + s(12);
     let tw = (rect.right - s(16) - size_w - s(12) - tx).max(s(80));
     let name_r = Rect::new(tx, rect.top + s(8), tw, s(20));
-    ctx.c.text(name_r, &app.name, ctx.fonts.body_bold, t.text, false);
+    ctx.gdi()
+        .text(name_r, &app.name, ctx.fonts.body_bold, t.text, false);
     let sub = if app.version.is_empty() {
         copy::app_type(app).to_owned()
     } else {
         format!("{}  •  {}", copy::app_type(app), app.version)
     };
-    ctx.c.text(Rect::new(tx, rect.top + s(27), tw, s(16)), &sub, ctx.fonts.small, t.muted, false);
+    ctx.gdi().text(
+        Rect::new(tx, rect.top + s(27), tw, s(16)),
+        &sub,
+        ctx.fonts.small,
+        t.muted,
+        false,
+    );
 
     let size_txt = match ctx.data.app_sizes.get(&app.id) {
         Some(rep) if rep.total_bytes > 0 => {
@@ -2084,7 +2959,7 @@ fn paint_app_row(
         size_w,
         s(20),
     );
-    ctx.c.text_right(
+    ctx.gdi().text_right(
         sz_r,
         &size_txt,
         ctx.fonts.body_bold,
@@ -2096,33 +2971,27 @@ fn paint_app_row(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_leftover_row(
     ctx: &RenderCtx<'_>,
-    idx: usize,
-    kind: Kind,
-    location: &str,
-    bytes: Option<u64>,
-    show_check: bool,
-    checked: bool,
+    opts: LeftoverRowOpts<'_>,
     rect: Rect,
     frame: &mut SceneFrame,
 ) {
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let enabled = !ctx.data.action_busy && ctx.data.confirm.is_none();
-    let row_id = HitId::Row(idx);
-    frame.push(row_id, rect, enabled && show_check);
-    paint_row_shell(ctx, row_id, rect, checked, false);
+    let row_id = HitId::Row(opts.idx);
+    frame.push(row_id, rect, enabled && opts.show_check);
+    paint_row_shell(ctx, row_id, rect, opts.checked, false);
 
     let mut x = rect.left + s(14);
-    if show_check {
+    if opts.show_check {
         let cb = Rect::new(x, rect.top + (rect.height() - s(18)) / 2, s(18), s(18));
-        frame.push(HitId::RowCheck(idx), cb.inset(-s(6)), enabled);
-        paint_checkbox(ctx, cb, checked, ctx.hover(HitId::RowCheck(idx)));
+        frame.push(HitId::RowCheck(opts.idx), cb.inset(-s(6)), enabled);
+        paint_checkbox(ctx, cb, opts.checked, ctx.hover(HitId::RowCheck(opts.idx)));
         x = cb.right + s(12);
     }
-    let tag_c = match kind {
+    let tag_c = match opts.kind {
         Kind::Cache => t.success,
         Kind::AndroidData => t.warning,
         Kind::RegistrySettings => t.info,
@@ -2134,22 +3003,26 @@ fn paint_leftover_row(
     paint_tag_pill(
         ctx,
         Rect::new(x, rect.top + (rect.height() - s(22)) / 2, pill_w, s(22)),
-        copy::category(kind),
+        copy::category(opts.kind),
         tag_c,
     );
     let size_w = s(88);
     let tx = x + pill_w + s(12);
     let loc_w = (rect.right - s(16) - size_w - s(8) - tx).max(s(80));
     let loc_r = Rect::new(tx, rect.top + (rect.height() - s(18)) / 2, loc_w, s(18));
-    ctx.c.path_text(loc_r, location, ctx.fonts.small, t.text);
-    let sz = bytes.filter(|&b| b > 0).map_or("—".to_owned(), copy::format_bytes);
+    ctx.gdi()
+        .path_text(loc_r, opts.location, ctx.fonts.small, t.text);
+    let sz = opts
+        .bytes
+        .filter(|&b| b > 0)
+        .map_or("—".to_owned(), copy::format_bytes);
     let sz_r = Rect::new(
         rect.right - s(16) - size_w,
         rect.top + (rect.height() - s(20)) / 2,
         size_w,
         s(20),
     );
-    ctx.c.text_right(sz_r, &sz, ctx.fonts.body_bold, t.text);
+    ctx.gdi().text_right(sz_r, &sz, ctx.fonts.body_bold, t.text);
 }
 
 fn paint_disk_row(
@@ -2167,30 +3040,72 @@ fn paint_disk_row(
     frame.push(row_id, rect, enabled);
     paint_row_shell(ctx, row_id, rect, selected, selected);
 
-    let (badge_c, glyph) = match entry.protection {
-        PathProtection::SystemLocked => (t.danger, "!"),
-        PathProtection::ContainerOnly => (t.warning, "D"),
-        PathProtection::Deletable if entry.is_dir => (t.info, "D"),
-        PathProtection::Deletable => (ctx.accent_b, "F"),
+    let badge_c = match entry.protection {
+        PathProtection::SystemLocked => t.danger,
+        PathProtection::ContainerOnly => t.warning,
+        PathProtection::Deletable if entry.is_dir => t.info,
+        PathProtection::Deletable => ctx.accent_b,
     };
-    let badge = Rect::new(rect.left + s(14), rect.top + (rect.height() - s(28)) / 2, s(28), s(28));
-    let bg = mix(t.surface, badge_c, 0.22);
-    ctx.c.glass(badge, s(8), mix(t.surface, badge_c, 0.55), bg, bg);
-    ctx.c.text(badge, glyph, ctx.fonts.body_bold, badge_c, true);
+    let badge = Rect::new(
+        rect.left + s(14),
+        rect.top + (rect.height() - s(30)) / 2,
+        s(30),
+        s(30),
+    );
+    let bg = mix(t.surface, badge_c, 0.20);
+    if !t.contrast
+        && let Some(g) = ctx.gfx()
+    {
+        g.glass_card(
+            badge,
+            s(9) as f32,
+            gdiplus::argb(230, bg),
+            gdiplus::argb(224, bg),
+            gdiplus::argb(135, badge_c),
+            20,
+        );
+        let (bcx, bcy) = badge.center();
+        let ir = s(7) as f32;
+        match entry.protection {
+            PathProtection::SystemLocked => {
+                g.draw_shield_icon(bcx as f32, bcy as f32, ir, gdiplus::argb(245, badge_c));
+            }
+            _ if entry.is_dir => {
+                g.draw_folder_icon(bcx as f32, bcy as f32, ir, gdiplus::argb(245, badge_c));
+            }
+            _ => {
+                g.draw_file_icon(bcx as f32, bcy as f32, ir, gdiplus::argb(245, badge_c));
+            }
+        }
+    } else {
+        let glyph = match entry.protection {
+            PathProtection::SystemLocked => "!",
+            _ if entry.is_dir => "D",
+            _ => "F",
+        };
+        ctx.gdi()
+            .glass(badge, s(9), mix(t.surface, badge_c, 0.55), bg, bg);
+        ctx.gdi()
+            .text(badge, glyph, ctx.fonts.body_bold, badge_c, true);
+    }
 
     let size_w = s(86);
     let share_w = s(98);
-    let tag_w = if entry.protection == PathProtection::Deletable { 0 } else { s(88) };
+    let tag_w = if entry.protection == PathProtection::Deletable {
+        0
+    } else {
+        s(88)
+    };
     let tx = badge.right + s(12);
     let right_limit = rect.right - s(16) - size_w - share_w - tag_w - s(22);
-    ctx.c.text(
+    ctx.gdi().text(
         Rect::new(tx, rect.top + s(8), (right_limit - tx).max(s(80)), s(20)),
         &entry.name,
         ctx.fonts.body_bold,
         t.text,
         false,
     );
-    ctx.c.path_text(
+    ctx.gdi().path_text(
         Rect::new(tx, rect.top + s(27), (right_limit - tx).max(s(80)), s(16)),
         &entry.path.to_string_lossy(),
         ctx.fonts.small,
@@ -2212,19 +3127,36 @@ fn paint_disk_row(
         );
         paint_tag_pill(ctx, tag_r, lbl, col);
     }
-    ctx.c.text_right(
+    ctx.gdi().text_right(
         Rect::new(sx, rect.top + s(10), share_w, s(15)),
         &format!("{:.1}%", entry.share_percent),
         ctx.fonts.small,
         t.muted,
     );
     let bar = Rect::new(sx, rect.top + s(29), share_w, s(6));
-    ctx.c.round(bar, s(3), t.field);
     let ratio = (entry.share_percent / 100.0).clamp(0.0, 1.0);
     let fw = (bar.width() as f32 * ratio).round() as i32;
-    if fw > 0 {
-        let fc = if ratio >= 0.4 { t.danger } else { ctx.accent_a };
-        ctx.c.round(Rect::new(bar.left, bar.top, fw.max(s(4)), bar.height()), s(3), fc);
+    let fc = if ratio >= 0.4 { t.danger } else { ctx.accent_a };
+    if !t.contrast
+        && let Some(g) = ctx.gfx()
+    {
+        g.fill_round_rect(bar, s(3) as f32, gdiplus::argb(235, t.field));
+        if fw > 0 {
+            g.fill_round_rect(
+                Rect::new(bar.left, bar.top, fw.max(s(4)), bar.height()),
+                s(3) as f32,
+                gdiplus::argb(255, fc),
+            );
+        }
+    } else {
+        ctx.gdi().round(bar, s(3), t.field);
+        if fw > 0 {
+            ctx.gdi().round(
+                Rect::new(bar.left, bar.top, fw.max(s(4)), bar.height()),
+                s(3),
+                fc,
+            );
+        }
     }
     let sz_r = Rect::new(
         rect.right - s(16) - size_w,
@@ -2232,7 +3164,12 @@ fn paint_disk_row(
         size_w,
         s(20),
     );
-    ctx.c.text_right(sz_r, &copy::format_bytes(entry.bytes), ctx.fonts.body_bold, t.text);
+    ctx.gdi().text_right(
+        sz_r,
+        &copy::format_bytes(entry.bytes),
+        ctx.fonts.body_bold,
+        t.text,
+    );
 }
 
 fn paint_repair_row(
@@ -2249,7 +3186,12 @@ fn paint_repair_row(
     let enabled = !ctx.data.action_busy && ctx.data.confirm.is_none();
     let row_id = HitId::Row(idx);
     let chk_id = HitId::RowCheck(idx);
-    let cb = Rect::new(rect.left + s(14), rect.top + (rect.height() - s(18)) / 2, s(18), s(18));
+    let cb = Rect::new(
+        rect.left + s(14),
+        rect.top + (rect.height() - s(18)) / 2,
+        s(18),
+        s(18),
+    );
     frame.push(row_id, rect, enabled);
     frame.push(chk_id, cb.inset(-s(6)), enabled);
 
@@ -2260,8 +3202,9 @@ fn paint_repair_row(
     let tx = cb.right + s(12);
     let tw = (rect.right - s(16) - pill_w - s(14) - tx).max(s(80));
     let title_r = Rect::new(tx, rect.top + s(8), tw, s(20));
-    ctx.c.text(title_r, &item.title, ctx.fonts.body_bold, t.text, false);
-    ctx.c.text(
+    ctx.gdi()
+        .text(title_r, &item.title, ctx.fonts.body_bold, t.text, false);
+    ctx.gdi().text(
         Rect::new(tx, rect.top + s(27), tw, s(16)),
         &format!("{}  •  {}", item.status_note, item.detail),
         ctx.fonts.small,
@@ -2291,63 +3234,45 @@ fn paint_repair_row(
     paint_tag_pill(ctx, pill_r, &tag_txt, tag_c);
 }
 
-fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
-    let t = ctx.theme;
-    let hov = if opts.enabled { ctx.hover(opts.id) } else { 0.0 };
-    let prs = if opts.enabled { ctx.press(opts.id) } else { 0.0 };
-    frame.push(opts.id, opts.rect, opts.enabled);
-
-    let accent = if opts.danger { t.danger } else { ctx.accent_a };
-    if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
-    {
-        if opts.active {
-            g.draw_primary_capsule(
-                opts.rect,
-                GlowStyle {
-                    start: mix(accent, t.background, prs * 0.2),
-                    end: mix(
-                        if opts.danger { t.warning } else { ctx.accent_b },
-                        t.background,
-                        prs * 0.2,
-                    ),
-                    glow_strength: if opts.enabled { 0.36 + hov * 0.24 } else { 0.0 },
-                    rim: if ctx.is_focused(opts.id) {
-                        gdiplus::white_argb(240)
-                    } else {
-                        gdiplus::white_argb(135)
-                    },
-                },
-            );
-        } else {
-            let base = if opts.enabled {
-                mix(t.raised, accent, hov * 0.20)
-            } else {
-                mix(t.surface, t.field, 0.5)
-            };
-            let base = mix(base, t.background, prs * 0.24);
-            let rim_c = if ctx.is_focused(opts.id) {
-                accent
-            } else {
-                mix(t.border, accent, hov * 0.45)
-            };
-            g.draw_capsule_pill(
-                opts.rect,
-                gdiplus::argb(if opts.enabled { 215 } else { 125 }, base),
-                gdiplus::argb(if opts.enabled { 205 } else { 125 }, mix(base, t.field, 0.3)),
-                gdiplus::argb(if opts.enabled { 165 } else { 80 }, rim_c),
-                if opts.enabled { 32 } else { 10 },
-            );
-        }
-    } else {
-        ctx.c.glass(
-            opts.rect,
-            opts.rect.height() / 2,
-            if opts.active || ctx.is_focused(opts.id) { accent } else { t.border },
-            if opts.active { accent } else { t.raised },
-            t.surface,
-        );
+fn draw_button_glow(ctx: &RenderCtx<'_>, rect: Rect, danger: bool, strength: f32) {
+    if ctx.theme.contrast || strength <= 0.01 {
+        return;
     }
+    let (cx, cy) = rect.center();
+    let rx = (rect.width() as f32 * 0.68).round() as i32;
+    let ry = (rect.height() as f32 * 0.98).round() as i32;
+    let alpha = (strength.clamp(0.0, 1.0) * 110.0).round() as u8;
+    let blit = GlowBlit {
+        cx,
+        cy: cy + 2,
+        rx,
+        ry,
+        alpha,
+    };
+    if danger {
+        ctx.orbs.draw_glow_danger(ctx.gdi().0, blit);
+    } else {
+        ctx.orbs
+            .draw_glow_primary(ctx.gdi().0, ctx.data.mode.index(), blit);
+    }
+}
+
+fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
+    let s = |v| ctx.s(v);
+    let t = ctx.theme;
+    let hov = if opts.enabled {
+        ctx.hover(opts.id)
+    } else {
+        0.0
+    };
+    let prs = if opts.enabled {
+        ctx.press(opts.id)
+    } else {
+        0.0
+    };
+    frame.push(opts.id, opts.rect, opts.enabled);
+    let radius = s(10);
+    let accent = if opts.danger { t.danger } else { ctx.accent_a };
     let ink = if !opts.enabled {
         mix(t.muted, t.background, 0.28)
     } else if opts.active {
@@ -2355,60 +3280,188 @@ fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFra
     } else if opts.danger {
         mix(t.text, t.danger, 0.55)
     } else {
-        t.text
+        mix(t.text, t.muted, 0.14 - hov * 0.14)
     };
-    ctx.c.text(
-        opts.rect,
+
+    if !t.contrast {
+        if opts.active && opts.enabled {
+            draw_button_glow(ctx, opts.rect, opts.danger, 0.34 + hov * 0.28);
+        }
+        if let Some(g) = ctx.gfx() {
+            if opts.active {
+                g.draw_squircle_button(
+                    opts.rect,
+                    radius as f32,
+                    GlowStyle {
+                        start: mix(accent, t.background, prs * 0.2),
+                        end: mix(
+                            if opts.danger { t.warning } else { ctx.accent_b },
+                            t.background,
+                            prs * 0.2,
+                        ),
+                        rim: if ctx.is_focused(opts.id) {
+                            gdiplus::white_argb(240)
+                        } else {
+                            gdiplus::white_argb(145)
+                        },
+                    },
+                );
+            } else {
+                let fill_a = if opts.enabled {
+                    (15.0 + hov * 14.0 - prs * 5.0).max(8.0).round() as u8
+                } else {
+                    8
+                };
+                let bot_a = if opts.enabled {
+                    (9.0 + hov * 10.0).round() as u8
+                } else {
+                    5
+                };
+                let rim_c = if ctx.is_focused(opts.id) {
+                    gdiplus::argb(215, accent)
+                } else if opts.danger && opts.enabled {
+                    gdiplus::argb((95.0 + hov * 80.0).round() as u8, t.danger)
+                } else {
+                    gdiplus::white_argb(if opts.enabled {
+                        (24.0 + hov * 24.0).round() as u8
+                    } else {
+                        12
+                    })
+                };
+                g.glass_card(
+                    opts.rect,
+                    radius as f32,
+                    gdiplus::white_argb(fill_a),
+                    gdiplus::white_argb(bot_a),
+                    rim_c,
+                    if opts.enabled { 24 } else { 8 },
+                );
+            }
+            if opts.icon != BtnIcon::None {
+                let icx = (opts.rect.left + s(16)) as f32;
+                let icy = (opts.rect.top + opts.rect.height() / 2) as f32;
+                let ir = s(5).max(4) as f32;
+                let ic = gdiplus::argb(if opts.enabled { 235 } else { 110 }, ink);
+                match opts.icon {
+                    BtnIcon::Refresh => g.draw_refresh_icon(icx, icy, ir, ic),
+                    BtnIcon::ChevronUp => g.draw_chevron_up_icon(icx, icy, ir, ic),
+                    BtnIcon::Shield => g.draw_shield_icon(icx, icy, ir, ic),
+                    BtnIcon::Gear => g.draw_gear_icon(icx, icy, ir, ic),
+                    BtnIcon::None => {}
+                }
+            }
+        }
+    } else {
+        ctx.gdi().glass(
+            opts.rect,
+            radius,
+            if opts.active || ctx.is_focused(opts.id) {
+                accent
+            } else {
+                t.border
+            },
+            if opts.active { accent } else { t.raised },
+            t.surface,
+        );
+    }
+
+    let text_rect = if opts.icon != BtnIcon::None {
+        Rect::new(
+            opts.rect.left + s(24),
+            opts.rect.top,
+            opts.rect.width() - s(28),
+            opts.rect.height(),
+        )
+    } else {
+        opts.rect
+    };
+    ctx.gdi().text(
+        text_rect,
         opts.label,
-        if opts.active { ctx.fonts.small_bold } else { ctx.fonts.small },
+        if opts.active {
+            ctx.fonts.small_bold
+        } else {
+            ctx.fonts.small
+        },
         ink,
         true,
     );
 }
 
 fn draw_primary_cta(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
+    let s = |v| ctx.s(v);
     let t = ctx.theme;
-    let hov = if opts.enabled { ctx.hover(opts.id) } else { 0.0 };
-    let prs = if opts.enabled { ctx.press(opts.id) } else { 0.0 };
-    frame.push(opts.id, opts.rect, opts.enabled);
-    let (start, end) = if opts.danger {
-        (mix(t.danger, rgb_white(), hov * 0.08), mix(rgb_coral(), rgb_white(), hov * 0.06))
+    let hov = if opts.enabled {
+        ctx.hover(opts.id)
     } else {
-        (mix(ctx.accent_a, rgb_white(), hov * 0.10), mix(ctx.accent_b, rgb_white(), hov * 0.08))
+        0.0
     };
-    let s1 = mix(start, t.background, if opts.enabled { prs * 0.2 } else { 0.45 });
-    let s2 = mix(end, t.background, if opts.enabled { prs * 0.2 } else { 0.45 });
-
-    if !t.contrast
-        && let Some(g) = Graphics::from_hdc(ctx.c.0)
-    {
-        g.draw_primary_capsule(
-            opts.rect,
-            GlowStyle {
-                start: s1,
-                end: s2,
-                glow_strength: if opts.enabled { 0.52 + hov * 0.30 } else { 0.0 },
-                rim: if ctx.is_focused(opts.id) {
-                    gdiplus::white_argb(245)
-                } else {
-                    gdiplus::white_argb(if opts.enabled { 155 } else { 60 })
-                },
-            },
-        );
+    let prs = if opts.enabled {
+        ctx.press(opts.id)
     } else {
-        ctx.c.glass(
+        0.0
+    };
+    frame.push(opts.id, opts.rect, opts.enabled);
+    let radius = s(11);
+    let (start, end) = if opts.danger {
+        (
+            mix(t.danger, rgb_white(), hov * 0.09),
+            mix(rgb_coral(), rgb_white(), hov * 0.07),
+        )
+    } else {
+        (
+            mix(ctx.accent_a, rgb_white(), hov * 0.11),
+            mix(ctx.accent_b, rgb_white(), hov * 0.09),
+        )
+    };
+    let s1 = mix(
+        start,
+        t.background,
+        if opts.enabled { prs * 0.2 } else { 0.45 },
+    );
+    let s2 = mix(
+        end,
+        t.background,
+        if opts.enabled { prs * 0.2 } else { 0.45 },
+    );
+
+    if !t.contrast {
+        if opts.enabled {
+            draw_button_glow(ctx, opts.rect, opts.danger, 0.56 + hov * 0.36);
+        }
+        if let Some(g) = ctx.gfx() {
+            g.draw_squircle_button(
+                opts.rect,
+                radius as f32,
+                GlowStyle {
+                    start: s1,
+                    end: s2,
+                    rim: if ctx.is_focused(opts.id) {
+                        gdiplus::white_argb(245)
+                    } else {
+                        gdiplus::white_argb(if opts.enabled { 165 } else { 60 })
+                    },
+                },
+            );
+        }
+    } else {
+        ctx.gdi().glass(
             opts.rect,
-            opts.rect.height() / 2,
+            radius,
             if opts.enabled { start } else { t.border },
             s1,
             s2,
         );
     }
-    ctx.c.text(
+    ctx.gdi().text(
         opts.rect,
         opts.label,
         ctx.fonts.body_bold,
-        if opts.enabled { t.ink } else { mix(t.muted, t.background, 0.25) },
+        if opts.enabled {
+            t.ink
+        } else {
+            mix(t.muted, t.background, 0.25)
+        },
         true,
     );
 }
@@ -2422,28 +3475,45 @@ fn paint_action_bar(
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let bar = opts.rect;
+    let dock_r = s(15) as f32;
 
-    // 1. Confirmation mode: inline frosted coral bar preserving separate confirmations.
+    // 1. Confirmation mode: crimson-obsidian frosted command dock with warning emblem.
     if let Some(confirm) = &ctx.data.confirm {
         if !t.contrast
-            && let Some(g) = Graphics::from_hdc(ctx.c.0)
+            && let Some(g) = ctx.gfx()
         {
             g.glass_card(
                 bar,
-                s(14) as f32,
+                dock_r,
                 gdiplus::argb(232, mix(t.surface, t.danger, 0.22)),
                 gdiplus::argb(232, mix(t.surface, t.danger, 0.14)),
-                gdiplus::argb(200, mix(t.border, t.danger, 0.65)),
+                gdiplus::argb(180, mix(t.border, t.danger, 0.65)),
                 40,
             );
+            g.draw_warning_icon(
+                (bar.left + s(24)) as f32,
+                (bar.top + bar.height() / 2) as f32,
+                s(9) as f32,
+                gdiplus::argb(245, t.danger),
+            );
         } else {
-            ctx.c.glass(bar, s(14), t.danger, t.raised, t.surface);
+            ctx.gdi().glass(bar, s(15), t.danger, t.raised, t.surface);
         }
-        let no_rect = Rect::new(bar.right - s(208), bar.top + s(5), s(90), s(32));
-        let yes_rect = Rect::new(bar.right - s(110), bar.top + s(5), s(102), s(32));
-        let msg_w = (no_rect.left - bar.left - s(24)).max(s(120));
-        ctx.c.text(
-            Rect::new(bar.left + s(16), bar.top, msg_w, bar.height()),
+        let no_rect = Rect::new(
+            bar.right - s(212),
+            bar.top + (bar.height() - s(36)) / 2,
+            s(90),
+            s(36),
+        );
+        let yes_rect = Rect::new(
+            bar.right - s(114),
+            bar.top + (bar.height() - s(36)) / 2,
+            s(104),
+            s(36),
+        );
+        let msg_w = (no_rect.left - bar.left - s(52)).max(s(120));
+        ctx.gdi().text(
+            Rect::new(bar.left + s(42), bar.top, msg_w, bar.height()),
             &format!("{}  {}", confirm.title, confirm.detail),
             ctx.fonts.body_bold,
             t.text,
@@ -2455,6 +3525,7 @@ fn paint_action_bar(
                 id: HitId::ConfirmNo,
                 rect: no_rect,
                 label: copy::CANCEL,
+                icon: BtnIcon::None,
                 active: false,
                 enabled: true,
                 danger: false,
@@ -2467,6 +3538,7 @@ fn paint_action_bar(
                 id: HitId::ConfirmYes,
                 rect: yes_rect,
                 label: copy::CONFIRM,
+                icon: BtnIcon::None,
                 active: true,
                 enabled: true,
                 danger: true,
@@ -2476,32 +3548,32 @@ fn paint_action_bar(
         return;
     }
 
-    // 2. Blocking action running: calm inline 8-spoke spinner + status text (no bouncing bar!).
+    // 2. Blocking action running: calm frosted command dock with smooth 8-spoke spinner.
     if ctx.data.action_busy {
         if !t.contrast
-            && let Some(g) = Graphics::from_hdc(ctx.c.0)
+            && let Some(g) = ctx.gfx()
         {
             g.glass_card(
                 bar,
-                s(14) as f32,
+                dock_r,
                 gdiplus::argb(215, mix(t.surface, ctx.accent_a, 0.14)),
                 gdiplus::argb(215, t.surface),
-                gdiplus::argb(165, ctx.accent_a),
+                gdiplus::argb(150, ctx.accent_a),
                 32,
             );
-            let phase = (ctx.anim.elapsed_secs(t.motion_enabled) * 1.2).fract();
+            let phase = (ctx.anim.elapsed_secs(t.motion_enabled) * 1.25).fract();
             g.draw_activity_spinner(
-                (bar.left + s(24)) as f32,
+                (bar.left + s(26)) as f32,
                 (bar.top + bar.height() / 2) as f32,
                 s(8) as f32,
                 phase,
                 ctx.accent_a,
             );
         } else {
-            ctx.c.glass(bar, s(14), t.accent, t.raised, t.surface);
+            ctx.gdi().glass(bar, s(15), t.accent, t.raised, t.surface);
         }
-        ctx.c.text(
-            Rect::new(bar.left + s(42), bar.top, bar.width() - s(56), bar.height()),
+        ctx.gdi().text(
+            Rect::new(bar.left + s(46), bar.top, bar.width() - s(60), bar.height()),
             ctx.data.status,
             ctx.fonts.body,
             t.text,
@@ -2510,9 +3582,26 @@ fn paint_action_bar(
         return;
     }
 
-    // 3. Normal action bar: left Rescan + secondary pills, right glowing primary capsule CTA.
-    let mut x = bar.left;
-    let rescan_w = s(82);
+    // 3. Normal mode: unified floating frosted glass command dock.
+    if !t.contrast
+        && let Some(g) = ctx.gfx()
+    {
+        g.glass_card(
+            bar,
+            dock_r,
+            gdiplus::argb(205, mix(t.surface, t.raised, 0.36)),
+            gdiplus::argb(218, mix(t.surface, t.field, 0.42)),
+            gdiplus::white_argb(24),
+            42,
+        );
+    } else {
+        ctx.gdi().glass(bar, s(15), t.border, t.surface, t.surface);
+    }
+
+    let btn_h = s(36);
+    let btn_y = bar.top + (bar.height() - btn_h) / 2;
+    let mut x = bar.left + s(10);
+    let rescan_w = s(94);
     let rescan_lbl = if ctx.data.mode == Mode::Apps {
         copy::REFRESH
     } else {
@@ -2522,8 +3611,9 @@ fn paint_action_bar(
         ctx,
         PillOpts {
             id: HitId::Rescan,
-            rect: Rect::new(x, bar.top + s(4), rescan_w, s(34)),
+            rect: Rect::new(x, btn_y, rescan_w, btn_h),
             label: rescan_lbl,
+            icon: BtnIcon::Refresh,
             active: false,
             enabled: true,
             danger: false,
@@ -2532,11 +3622,17 @@ fn paint_action_bar(
     );
     x += rescan_w + s(8);
 
-    let cta_w = (s(44) + opts.primary_label.len() as i32 * s(8)).clamp(s(128), s(192));
-    let cta_rect = Rect::new(bar.right - cta_w, bar.top + s(2), cta_w, s(38));
+    let cta_w = (s(46) + opts.primary_label.len() as i32 * s(8)).clamp(s(132), s(200));
+    let cta_h = s(38);
+    let cta_rect = Rect::new(
+        bar.right - s(10) - cta_w,
+        bar.top + (bar.height() - cta_h) / 2,
+        cta_w,
+        cta_h,
+    );
 
     for &(id, label, enabled, danger) in secondary {
-        let w = (s(24) + label.len() as i32 * s(6)).clamp(s(60), s(112));
+        let w = (s(24) + label.len() as i32 * s(6)).clamp(s(60), s(114));
         if x + w > cta_rect.left - s(10) {
             break;
         }
@@ -2544,8 +3640,9 @@ fn paint_action_bar(
             ctx,
             PillOpts {
                 id,
-                rect: Rect::new(x, bar.top + s(5), w, s(32)),
+                rect: Rect::new(x, btn_y, w, btn_h),
                 label,
+                icon: BtnIcon::None,
                 active: false,
                 enabled,
                 danger,
@@ -2561,6 +3658,7 @@ fn paint_action_bar(
             id: HitId::PrimaryAction,
             rect: cta_rect,
             label: opts.primary_label,
+            icon: BtnIcon::None,
             active: true,
             enabled: opts.primary_enabled,
             danger: opts.primary_danger,

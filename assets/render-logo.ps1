@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-function New-RoundedPath([float]$X, [float]$Y, [float]$Size, [float]$Radius) {
+function New-SquirclePath([float]$X, [float]$Y, [float]$Size, [float]$Radius) {
     $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
     $diameter = 2 * $Radius
     $end = $Size - $diameter
@@ -13,59 +13,100 @@ function New-RoundedPath([float]$X, [float]$Y, [float]$Size, [float]$Radius) {
     return $path
 }
 
-function New-Color([string]$Hex) {
-    return [System.Drawing.ColorTranslator]::FromHtml("#$Hex")
+function New-SparklePath([float]$Cx, [float]$Cy, [float]$Radius) {
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $c = $Radius * 0.175
+    $path.AddBezier($Cx, $Cy - $Radius, $Cx + $c, $Cy - $c, $Cx + $c, $Cy - $c, $Cx + $Radius, $Cy)
+    $path.AddBezier($Cx + $Radius, $Cy, $Cx + $c, $Cy + $c, $Cx + $c, $Cy + $c, $Cx, $Cy + $Radius)
+    $path.AddBezier($Cx, $Cy + $Radius, $Cx - $c, $Cy + $c, $Cx - $c, $Cy + $c, $Cx - $Radius, $Cy)
+    $path.AddBezier($Cx - $Radius, $Cy, $Cx - $c, $Cy - $c, $Cx - $c, $Cy - $c, $Cx, $Cy - $Radius)
+    $path.CloseFigure()
+    return $path
+}
+
+function New-Argb([int]$Alpha, [string]$Hex) {
+    $base = [System.Drawing.ColorTranslator]::FromHtml("#$Hex")
+    return [System.Drawing.Color]::FromArgb($Alpha, $base.R, $base.G, $base.B)
 }
 
 function New-MasterLogo {
     $bitmap = [System.Drawing.Bitmap]::new(512, 512, 'Format32bppArgb')
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $graphics.SmoothingMode = 'AntiAlias'
+    $graphics.PixelOffsetMode = 'HighQuality'
+    $graphics.Clear([System.Drawing.Color]::Transparent)
     $graphics.ScaleTransform(4, 4)
-    $background = New-RoundedPath 5 5 118 27
-    $tile = [System.Drawing.RectangleF]::new(5, 5, 118, 118)
+
+    $disposables = [System.Collections.Generic.List[object]]::new()
+
+    # Flagship purple-to-magenta diagonal squircle body, centered cleanly for 16px-256px clarity.
+    $squircle = New-SquirclePath 8 8 112 28
     $baseBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-        $tile, (New-Color '263A70'), (New-Color '091429'), 54.0
+        [System.Drawing.PointF]::new(8, 8),
+        [System.Drawing.PointF]::new(120, 120),
+        (New-Argb 255 'B058FC'),
+        (New-Argb 255 'EC4EAE')
     )
-    $frame = [System.Drawing.Pen]::new((New-Color '56829F'), 1.25)
-    $graphics.FillPath($baseBrush, $background)
-    $graphics.DrawPath($frame, $background)
+    $graphics.FillPath($baseBrush, $squircle)
+    $disposables.Add($baseBrush)
 
-    $glass = [System.Drawing.Drawing2D.GraphicsPath]::new()
-    $glass.AddLines([System.Drawing.PointF[]]@(
-        [System.Drawing.PointF]::new(20, 81), [System.Drawing.PointF]::new(46, 42),
-        [System.Drawing.PointF]::new(92, 30), [System.Drawing.PointF]::new(106, 44),
-        [System.Drawing.PointF]::new(83, 82), [System.Drawing.PointF]::new(36, 99)
-    ))
-    $glass.CloseFigure()
-    $glassBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-        $glass.GetBounds(), (New-Color '437CAF'), (New-Color '20436C'), 60.0
+    # Clipped glass interior layers (bottom depth, subtle top dome sheen, center sparkle bloom).
+    $state = $graphics.Save()
+    $graphics.SetClip($squircle)
+
+    $depthPath = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $depthPath.AddEllipse(42, 54, 96, 86)
+    $depthBrush = [System.Drawing.Drawing2D.PathGradientBrush]::new($depthPath)
+    $depthBrush.CenterColor = (New-Argb 110 'FF5CC0')
+    $depthBrush.SurroundColors = @([System.Drawing.Color]::FromArgb(0, 236, 78, 174))
+    $graphics.FillPath($depthBrush, $depthPath)
+    $disposables.Add($depthPath)
+    $disposables.Add($depthBrush)
+
+    $sheenBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        [System.Drawing.PointF]::new(64, 8),
+        [System.Drawing.PointF]::new(64, 58),
+        (New-Argb 82 'FFFFFF'),
+        [System.Drawing.Color]::FromArgb(0, 255, 255, 255)
     )
-    $glassEdge = [System.Drawing.Pen]::new((New-Color '76BEE4'), 1.3)
-    $glassEdge.LineJoin = 'Round'
-    $graphics.FillPath($glassBrush, $glass)
-    $graphics.DrawPath($glassEdge, $glass)
+    $graphics.FillEllipse($sheenBrush, 4, -18, 120, 74)
+    $disposables.Add($sheenBrush)
 
-    $sweep = [System.Drawing.Drawing2D.GraphicsPath]::new()
-    $sweep.StartFigure()
-    $sweep.AddBezier(27, 70, 37, 61, 44, 65, 54, 72)
-    $sweep.AddBezier(54, 72, 70, 57, 86, 43, 106, 35)
-    $sweep.AddBezier(106, 35, 90, 54, 74, 75, 58, 90)
-    $sweep.AddBezier(58, 90, 47, 92, 37, 77, 27, 70)
-    $sweep.CloseFigure()
-    $sweepBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-        $sweep.GetBounds(), (New-Color 'E5FDFF'), (New-Color '46D6DF'), 38.0
-    )
-    $graphics.FillPath($sweepBrush, $sweep)
+    $bloomPath = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $bloomPath.AddEllipse(20, 20, 88, 88)
+    $bloomBrush = [System.Drawing.Drawing2D.PathGradientBrush]::new($bloomPath)
+    $bloomBrush.CenterColor = [System.Drawing.Color]::FromArgb(95, 255, 255, 255)
+    $bloomBrush.SurroundColors = @([System.Drawing.Color]::FromArgb(0, 255, 255, 255))
+    $graphics.FillPath($bloomBrush, $bloomPath)
+    $disposables.Add($bloomPath)
+    $disposables.Add($bloomBrush)
 
-    $reflection = [System.Drawing.Pen]::new((New-Color '3D759E'), 1.6)
-    $reflection.StartCap = 'Round'
-    $reflection.EndCap = 'Round'
-    $graphics.DrawBezier($reflection, 63, 104, 79, 100, 94, 93, 102, 85)
+    $graphics.Restore($state)
 
-    foreach ($resource in @($reflection, $sweepBrush, $sweep, $glassEdge, $glassBrush, $glass, $frame, $baseBrush, $background, $graphics)) {
+    # Crisp glass inner rim hairline.
+    $rimPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(128, 255, 255, 255), 1.8)
+    $graphics.DrawPath($rimPen, $squircle)
+    $disposables.Add($rimPen)
+
+    # Soft halo behind the 4-point sparkle emblem.
+    $haloSparkle = New-SparklePath 64 64 38
+    $haloBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(62, 255, 255, 255))
+    $graphics.FillPath($haloBrush, $haloSparkle)
+    $disposables.Add($haloSparkle)
+    $disposables.Add($haloBrush)
+
+    # Sharp pure-white 4-point sparkle emblem matching the app's flagship hero identity.
+    $sparkle = New-SparklePath 64 64 33
+    $sparkleBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 255, 255, 255))
+    $graphics.FillPath($sparkleBrush, $sparkle)
+    $disposables.Add($sparkle)
+    $disposables.Add($sparkleBrush)
+
+    $disposables.Add($squircle)
+    foreach ($resource in $disposables) {
         $resource.Dispose()
     }
+    $graphics.Dispose()
     return $bitmap
 }
 
@@ -81,6 +122,7 @@ try {
         try {
             $graphics.InterpolationMode = 'HighQualityBicubic'
             $graphics.PixelOffsetMode = 'HighQuality'
+            $graphics.SmoothingMode = 'AntiAlias'
             $graphics.DrawImage($master, 0, 0, $size, $size)
             $image.Save($stream, 'Png')
             $frames.Add($stream.ToArray())

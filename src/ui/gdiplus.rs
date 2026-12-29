@@ -11,7 +11,10 @@ const SMOOTHING_ANTI_ALIAS: i32 = 4;
 const WRAP_TILE_FLIP_XY: i32 = 3;
 const UNIT_PIXEL: i32 = 2;
 const LINE_CAP_ROUND: i32 = 2;
+pub const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
 pub const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000e_200b;
+const COMBINE_MODE_REPLACE: i32 = 0;
+const FLUSH_INTENTION_SYNC: i32 = 1;
 
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -32,15 +35,21 @@ struct PointF {
 
 #[link(name = "gdiplus")]
 unsafe extern "system" {
-    fn GdiplusStartup(
-        token: *mut usize,
-        input: *const GdiplusStartupInput,
-        output: Handle,
-    ) -> i32;
+    fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: Handle) -> i32;
     fn GdiplusShutdown(token: usize);
     fn GdipCreateFromHDC(hdc: Handle, graphics: *mut Handle) -> i32;
     fn GdipDeleteGraphics(graphics: Handle) -> i32;
+    fn GdipFlush(graphics: Handle, intention: i32) -> i32;
     fn GdipSetSmoothingMode(graphics: Handle, mode: i32) -> i32;
+    fn GdipSetClipRectI(
+        graphics: Handle,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        combine_mode: i32,
+    ) -> i32;
+    fn GdipResetClip(graphics: Handle) -> i32;
     fn GdipCreateBitmapFromScan0(
         width: i32,
         height: i32,
@@ -197,7 +206,6 @@ pub struct OrbStyle {
 pub struct GlowStyle {
     pub start: Color,
     pub end: Color,
-    pub glow_strength: f32,
     pub rim: u32,
 }
 
@@ -243,20 +251,23 @@ pub struct BitmapGraphics {
 impl BitmapGraphics {
     /// Safety: `scan0` must remain valid and writable for `width * height * 4` bytes until drop.
     pub unsafe fn from_pargb_scan0(width: i32, height: i32, scan0: *mut u8) -> Option<Self> {
+        unsafe { Self::from_scan0(width, height, scan0, PIXEL_FORMAT_32BPP_PARGB) }
+    }
+
+    /// Creates a GDI+ graphics context backed by an opaque 32-bit top-down RGB DIB.
+    /// Safety: `scan0` must remain valid and writable for `width * height * 4` bytes until drop.
+    pub unsafe fn from_rgb32_scan0(width: i32, height: i32, scan0: *mut u8) -> Option<Self> {
+        unsafe { Self::from_scan0(width, height, scan0, PIXEL_FORMAT_32BPP_RGB) }
+    }
+
+    unsafe fn from_scan0(width: i32, height: i32, scan0: *mut u8, format: i32) -> Option<Self> {
         if !available() || width <= 0 || height <= 0 || scan0.is_null() {
             return None;
         }
         let mut image = null_mut();
         // Top-down DIB uses a positive stride equal to width * 4 bytes.
         let status = unsafe {
-            GdipCreateBitmapFromScan0(
-                width,
-                height,
-                width * 4,
-                PIXEL_FORMAT_32BPP_PARGB,
-                scan0,
-                &mut image,
-            )
+            GdipCreateBitmapFromScan0(width, height, width * 4, format, scan0, &mut image)
         };
         if status != OK || image.is_null() {
             return None;
@@ -331,10 +342,50 @@ impl Path {
         let c = r * 0.14;
         // Symmetric concave cubic Beziers match the glowing Super Mac star emblem.
         unsafe {
-            GdipAddPathBezier(path.0, cx, cy - r, cx + c, cy - c, cx + c, cy - c, cx + r, cy);
-            GdipAddPathBezier(path.0, cx + r, cy, cx + c, cy + c, cx + c, cy + c, cx, cy + r);
-            GdipAddPathBezier(path.0, cx, cy + r, cx - c, cy + c, cx - c, cy + c, cx - r, cy);
-            GdipAddPathBezier(path.0, cx - r, cy, cx - c, cy - c, cx - c, cy - c, cx, cy - r);
+            GdipAddPathBezier(
+                path.0,
+                cx,
+                cy - r,
+                cx + c,
+                cy - c,
+                cx + c,
+                cy - c,
+                cx + r,
+                cy,
+            );
+            GdipAddPathBezier(
+                path.0,
+                cx + r,
+                cy,
+                cx + c,
+                cy + c,
+                cx + c,
+                cy + c,
+                cx,
+                cy + r,
+            );
+            GdipAddPathBezier(
+                path.0,
+                cx,
+                cy + r,
+                cx - c,
+                cy + c,
+                cx - c,
+                cy + c,
+                cx - r,
+                cy,
+            );
+            GdipAddPathBezier(
+                path.0,
+                cx - r,
+                cy,
+                cx - c,
+                cy - c,
+                cx - c,
+                cy - c,
+                cx,
+                cy - r,
+            );
             GdipClosePathFigure(path.0);
         }
         Some(path)
@@ -497,6 +548,37 @@ impl Graphics {
         Some(Self(handle))
     }
 
+    pub fn flush(&self) {
+        unsafe { GdipFlush(self.0, FLUSH_INTENTION_SYNC) };
+    }
+
+    pub fn set_clip_rect(&self, rect: Rect) {
+        unsafe {
+            GdipSetClipRectI(
+                self.0,
+                rect.left,
+                rect.top,
+                rect.width().max(0),
+                rect.height().max(0),
+                COMBINE_MODE_REPLACE,
+            );
+        }
+    }
+
+    pub fn reset_clip(&self) {
+        unsafe { GdipResetClip(self.0) };
+    }
+
+    pub fn draw_ellipse_stroke(&self, cx: f32, cy: f32, rx: f32, ry: f32, color: u32, width: f32) {
+        if rx < 1.0 || ry < 1.0 {
+            return;
+        }
+        let Some(pen) = Pen::round(color, width) else {
+            return;
+        };
+        unsafe { GdipDrawEllipse(self.0, pen.0, cx - rx, cy - ry, rx * 2.0, ry * 2.0) };
+    }
+
     pub fn fill_radial_glow(&self, cx: f32, cy: f32, rx: f32, ry: f32, center: u32, edge: u32) {
         if rx < 1.0 || ry < 1.0 {
             return;
@@ -602,27 +684,15 @@ impl Graphics {
         self.stroke_round_rect(stroke_rect, radius, rim, 1.0);
     }
 
-    /// Draws a capsule pill button with soft outer bloom, diagonal gradient, sheen, and rim.
-    pub fn draw_primary_capsule(&self, rect: Rect, style: GlowStyle) {
+    /// Draws a squircle primary button with diagonal gradient, glass sheen, and crisp rim.
+    /// Outer bloom halo is composited separately via cached radial glow sprites.
+    pub fn draw_squircle_button(&self, rect: Rect, radius: f32, style: GlowStyle) {
         if rect.width() < 4 || rect.height() < 4 {
             return;
         }
-        let radius = rect.height() as f32 * 0.5;
-        let cx = rect.left as f32 + rect.width() as f32 * 0.5;
-        let cy = rect.top as f32 + rect.height() as f32 * 0.5;
-        if style.glow_strength > 0.01 {
-            let alpha = (style.glow_strength.clamp(0.0, 1.0) * 102.0).round() as u8;
-            let mid = mix(style.start, style.end, 0.5);
-            self.fill_radial_glow(
-                cx,
-                cy + 2.0,
-                rect.width() as f32 * 0.62,
-                rect.height() as f32 * 0.92,
-                argb(alpha, mid),
-                argb(0, mid),
-            );
-        }
-        self.fill_round_rect_diagonal(rect, radius, argb(250, style.start), argb(250, style.end));
+        let max_r = rect.height() as f32 * 0.5;
+        let r = radius.clamp(1.0, max_r);
+        self.fill_round_rect_diagonal(rect, r, argb(252, style.start), argb(252, style.end));
         let sheen = Rect::new(
             rect.left + 2,
             rect.top + 1,
@@ -631,8 +701,8 @@ impl Graphics {
         );
         self.fill_round_rect_gradient(
             sheen,
-            (radius - 1.5).max(1.5),
-            white_argb(62),
+            (r - 1.5).max(1.5),
+            white_argb(66),
             white_argb(0),
             true,
         );
@@ -642,7 +712,7 @@ impl Graphics {
             rect.width().saturating_sub(1),
             rect.height().saturating_sub(1),
         );
-        self.stroke_round_rect(stroke_rect, radius, style.rim, 1.2);
+        self.stroke_round_rect(stroke_rect, r, style.rim, 1.25);
     }
 
     pub fn draw_capsule_pill(
@@ -706,100 +776,154 @@ impl Graphics {
         unsafe { GdipDrawLine(self.0, pen.0, x1, y1, x2, y2) };
     }
 
-    /// Draws the signature circular glowing Scan/Map CTA directly on the open canvas.
+    /// Draws the signature circular Scan/Map CTA sphere without expensive per-frame PathGradientBrush.
+    /// Outer radial bloom is composited by the caller via cached radial glow sprites.
     pub fn draw_scan_orb_button(&self, cx: f32, cy: f32, r: f32, style: GlowStyle) {
-        let glow_alpha = (style.glow_strength.clamp(0.0, 1.0) * 145.0).round() as u8;
-        let mid = mix(style.start, style.end, 0.48);
-        self.fill_radial_glow(
-            cx,
-            cy + 3.0,
-            r * 1.65,
-            r * 1.65,
-            argb(glow_alpha, mid),
-            argb(0, mid),
-        );
-        self.fill_circle_gradient(cx, cy, r, argb(252, style.start), argb(252, style.end));
-        let sheen_r = r * 0.78;
-        self.fill_radial_glow(
-            cx - r * 0.24,
-            cy - r * 0.28,
-            sheen_r * 0.85,
-            sheen_r * 0.58,
-            white_argb(96),
-            white_argb(0),
-        );
+        self.fill_circle_gradient(cx, cy, r, argb(254, style.start), argb(254, style.end));
+        // Inner lower-right depth rim tint.
         self.draw_arc(
             cx,
             cy,
-            r - 2.5,
+            r - 3.5,
             ArcStyle {
-                start_deg: 202.0,
-                sweep_deg: 108.0,
-                color: white_argb(115),
-                width: 1.7,
+                start_deg: 24.0,
+                sweep_deg: 112.0,
+                color: argb(95, mix(style.end, 0x0010_0820, 0.45)),
+                width: 3.0,
             },
         );
-        self.stroke_circle(cx, cy, r - 0.5, style.rim, 1.5);
+        // Upper dome glass sheen using a fast linear-gradient ellipse.
+        let sheen_rx = r * 0.68;
+        let sheen_ry = r * 0.40;
+        let sheen_cy = cy - r * 0.42;
+        if let Some(brush) = Brush::linear(
+            cx,
+            sheen_cy - sheen_ry,
+            cx,
+            sheen_cy + sheen_ry,
+            white_argb(104),
+            white_argb(0),
+        ) {
+            unsafe {
+                GdipFillEllipse(
+                    self.0,
+                    brush.0,
+                    cx - sheen_rx,
+                    sheen_cy - sheen_ry,
+                    sheen_rx * 2.0,
+                    sheen_ry * 2.0,
+                );
+            }
+        }
+        self.draw_arc(
+            cx,
+            cy,
+            r - 2.6,
+            ArcStyle {
+                start_deg: 204.0,
+                sweep_deg: 108.0,
+                color: white_argb(145),
+                width: 2.0,
+            },
+        );
+        self.stroke_circle(cx, cy, r - 0.6, style.rim, 1.6);
     }
 
-    /// Renders a high-detail translucent glass orb once into a premultiplied ARGB sprite.
+    /// Renders a high-detail translucent obsidian-glass orb once into a premultiplied ARGB sprite.
     pub fn draw_orb_sprite_content(&self, cx: f32, cy: f32, radius: f32, style: OrbStyle) {
         let halo_r = radius * 1.62;
-        let halo_mid = mix(style.primary, style.secondary, 0.42);
-        self.fill_radial_glow(cx, cy, halo_r, halo_r, argb(98, halo_mid), argb(0, halo_mid));
+        let halo_mid = mix(style.primary, style.secondary, 0.44);
+        self.fill_radial_glow(
+            cx,
+            cy,
+            halo_r,
+            halo_r,
+            argb(110, halo_mid),
+            argb(0, halo_mid),
+        );
 
-        // Translucent frosted glass shell with refractive highlights.
+        // Deep obsidian-glass core behind refractive caustics for stronger 3D depth.
         self.fill_circle_gradient(
             cx,
             cy,
             radius,
-            argb(148, mix(style.primary, 0x00ff_ffff, 0.36)),
-            argb(122, mix(style.secondary, 0x001a_1230, 0.22)),
+            argb(185, mix(style.primary, 0x00ff_ffff, 0.32)),
+            argb(170, mix(style.secondary, 0x0014_0c2a, 0.42)),
         );
         self.fill_radial_glow(
-            cx + radius * 0.30,
+            cx,
+            cy + radius * 0.08,
+            radius * 0.78,
+            radius * 0.78,
+            argb(95, mix(style.primary, 0x000e_0a1c, 0.68)),
+            argb(0, mix(style.primary, 0x000e_0a1c, 0.68)),
+        );
+        // Bottom-right secondary caustic bounce.
+        self.fill_radial_glow(
+            cx + radius * 0.32,
             cy + radius * 0.34,
-            radius * 0.72,
+            radius * 0.74,
             radius * 0.66,
-            argb(120, style.secondary),
+            argb(150, style.secondary),
             argb(0, style.secondary),
         );
+        // Top-left primary caustic bloom.
         self.fill_radial_glow(
             cx - radius * 0.30,
             cy - radius * 0.32,
-            radius * 0.62,
+            radius * 0.64,
             radius * 0.48,
-            white_argb(150),
+            white_argb(185),
             white_argb(0),
         );
+        // Double-layer specular dome highlight arcs.
         self.draw_arc(
             cx,
             cy,
             radius * 0.89,
             ArcStyle {
-                start_deg: 196.0,
-                sweep_deg: 94.0,
-                color: white_argb(185),
-                width: (radius * 0.052).clamp(1.2, 3.0),
+                start_deg: 194.0,
+                sweep_deg: 98.0,
+                color: white_argb(210),
+                width: (radius * 0.056).clamp(1.2, 3.6),
             },
         );
         self.draw_arc(
             cx,
             cy,
+            radius * 0.82,
+            ArcStyle {
+                start_deg: 204.0,
+                sweep_deg: 58.0,
+                color: white_argb(105),
+                width: (radius * 0.028).clamp(0.9, 1.8),
+            },
+        );
+        // Bottom Fresnel rim glow.
+        self.draw_arc(
+            cx,
+            cy,
             radius * 0.90,
             ArcStyle {
-                start_deg: 24.0,
-                sweep_deg: 82.0,
-                color: argb(135, style.secondary),
-                width: (radius * 0.036).clamp(1.0, 2.2),
+                start_deg: 22.0,
+                sweep_deg: 86.0,
+                color: argb(175, style.secondary),
+                width: (radius * 0.042).clamp(1.0, 2.6),
             },
         );
         self.stroke_circle(
             cx,
             cy,
             radius - 0.6,
-            white_argb(115),
-            (radius * 0.03).clamp(1.0, 1.8),
+            white_argb(138),
+            (radius * 0.032).clamp(1.0, 2.0),
+        );
+        self.stroke_circle(
+            cx,
+            cy,
+            radius * 0.94,
+            argb(72, mix(style.primary, 0x00ff_ffff, 0.45)),
+            (radius * 0.018).clamp(0.7, 1.2),
         );
 
         match style.kind {
@@ -813,49 +937,6 @@ impl Graphics {
             OrbKind::SystemRepair => {
                 self.draw_orb_shield(cx, cy, radius, style.primary, style.secondary)
             }
-        }
-    }
-
-    /// Renders a compact glowing brand tile sparkle for the sidebar header.
-    pub fn draw_brand_tile_content(&self, size: f32, primary: Color, secondary: Color) {
-        let pad = size * 0.16;
-        let rect = Rect::new(
-            pad.round() as i32,
-            pad.round() as i32,
-            (size - pad * 2.0).round() as i32,
-            (size - pad * 2.0).round() as i32,
-        );
-        let cx = size * 0.5;
-        let cy = size * 0.5;
-        self.fill_radial_glow(
-            cx,
-            cy,
-            size * 0.48,
-            size * 0.48,
-            argb(105, mix(primary, secondary, 0.5)),
-            argb(0, primary),
-        );
-        self.fill_round_rect_diagonal(
-            rect,
-            size * 0.22,
-            argb(255, primary),
-            argb(255, secondary),
-        );
-        self.stroke_round_rect(
-            Rect::new(
-                rect.left,
-                rect.top,
-                rect.width().saturating_sub(1),
-                rect.height().saturating_sub(1),
-            ),
-            size * 0.22,
-            white_argb(150),
-            1.1,
-        );
-        if let Some(outer) = Path::sparkle(cx, cy, size * 0.22)
-            && let Some(brush) = Brush::solid(white_argb(242))
-        {
-            unsafe { GdipFillPath(self.0, brush.0, outer.0) };
         }
     }
 
@@ -997,20 +1078,21 @@ impl Graphics {
         self.draw_line(x2, y2, x3, y3, white_argb(248), pen_w);
     }
 
-    /// Draws orbital radar ripples, comet arc, white tip, and counter-rotating inner arc.
-    /// The center glass orb is composited separately via `OrbCache` for locked 60fps speed.
+    /// Draws fast multi-layered orbital radar ripples, degree ticks, tapered comet arc,
+    /// and counter-rotating energy arcs. Returns the comet tip `(x, y)` for cached glow blitting.
     pub fn draw_orbital_scanner_rings(
         &self,
         cx: f32,
         cy: f32,
         outer_radius: f32,
         style: ScannerStyle,
-    ) {
+    ) -> (f32, f32) {
         let elapsed = style.elapsed_secs;
-        for phase_offset in [0.0_f32, 0.5] {
-            let p = (elapsed * 0.40 + phase_offset).fract();
-            let ripple_r = outer_radius * (0.58 + p * 0.62);
-            let alpha = ((1.0 - p).powi(2) * 62.0).round() as u8;
+        // 3 staggered smooth expanding sonar ripple rings.
+        for phase_offset in [0.0_f32, 0.333, 0.666] {
+            let p = (elapsed * 0.44 + phase_offset).fract();
+            let ripple_r = outer_radius * (0.62 + p * 0.66);
+            let alpha = ((1.0 - p).powi(3) * 74.0).round() as u8;
             if alpha > 2 {
                 self.stroke_circle(
                     cx,
@@ -1022,39 +1104,50 @@ impl Graphics {
             }
         }
 
-        let track_w = (outer_radius * 0.068).clamp(5.0, 9.0);
-        self.stroke_circle(cx, cy, outer_radius, white_argb(26), track_w);
+        // Subtle precision degree ticks outside the primary track.
+        let tick_inner = outer_radius * 1.075;
+        let tick_outer = outer_radius * 1.125;
+        for i in 0..24 {
+            let angle = (i as f32 / 24.0) * TAU + elapsed * 0.14;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let alpha = if i % 6 == 0 { 88 } else { 36 };
+            self.draw_line(
+                cx + tick_inner * cos_a,
+                cy + tick_inner * sin_a,
+                cx + tick_outer * cos_a,
+                cy + tick_outer * sin_a,
+                white_argb(alpha),
+                if i % 6 == 0 { 1.6 } else { 1.0 },
+            );
+        }
 
-        let comet_head_deg = (elapsed * 124.0) % 360.0;
-        let segments = 14_usize;
-        let total_sweep = 118.0_f32;
+        let track_w = (outer_radius * 0.068).clamp(5.0, 9.5);
+        self.stroke_circle(cx, cy, outer_radius, white_argb(24), track_w);
+
+        // Single-pass tapered comet arc (12 segments, zero double-wide overlapping strokes).
+        let comet_head_deg = (elapsed * 138.0) % 360.0;
+        let segments = 12_usize;
+        let total_sweep = 132.0_f32;
         let seg_sweep = total_sweep / segments as f32;
         for i in 0..segments {
             let frac = i as f32 / (segments - 1) as f32;
             let start = comet_head_deg - total_sweep + i as f32 * seg_sweep;
-            let c = mix(style.secondary, style.primary, frac);
-            let glow_alpha = (frac * 58.0).round() as u8;
-            let core_alpha = (72.0 + frac * 183.0).round() as u8;
+            let c = if frac > 0.78 {
+                mix(style.primary, 0x00ff_ffff, (frac - 0.78) / 0.22 * 0.72)
+            } else {
+                mix(style.secondary, style.primary, frac / 0.78)
+            };
+            let core_alpha = (25.0 + frac * frac * 230.0).round() as u8;
+            let seg_w = track_w * (0.35 + frac * 0.70);
             self.draw_arc(
                 cx,
                 cy,
                 outer_radius,
                 ArcStyle {
                     start_deg: start,
-                    sweep_deg: seg_sweep + 1.2,
-                    color: argb(glow_alpha, c),
-                    width: track_w * 2.2,
-                },
-            );
-            self.draw_arc(
-                cx,
-                cy,
-                outer_radius,
-                ArcStyle {
-                    start_deg: start,
-                    sweep_deg: seg_sweep + 1.2,
+                    sweep_deg: seg_sweep + 1.4,
                     color: argb(core_alpha, c),
-                    width: track_w,
+                    width: seg_w,
                 },
             );
         }
@@ -1062,30 +1155,42 @@ impl Graphics {
         let rad = comet_head_deg * PI / 180.0;
         let tip_x = cx + outer_radius * rad.cos();
         let tip_y = cy + outer_radius * rad.sin();
-        self.fill_radial_glow(
-            tip_x,
-            tip_y,
-            track_w * 2.2,
-            track_w * 2.2,
-            white_argb(200),
-            argb(0, style.primary),
-        );
-        self.fill_circle(tip_x, tip_y, track_w * 0.48, white_argb(255));
+        self.fill_circle(tip_x, tip_y, track_w * 0.52, white_argb(255));
 
-        let inner_r = outer_radius * 0.78;
-        let inner_head = -(elapsed * 182.0) % 360.0;
-        let inner_w = (outer_radius * 0.030).clamp(2.2, 4.0);
+        // Counter-rotating inner dual energy arcs + 2 orbiting satellite dots.
+        let inner_r = outer_radius * 0.77;
+        let inner_head = -(elapsed * 196.0) % 360.0;
+        let inner_w = (outer_radius * 0.032).clamp(2.2, 4.2);
         self.draw_arc(
             cx,
             cy,
             inner_r,
             ArcStyle {
                 start_deg: inner_head,
-                sweep_deg: 58.0,
-                color: argb(228, style.secondary),
+                sweep_deg: 64.0,
+                color: argb(235, style.secondary),
                 width: inner_w,
             },
         );
+        self.draw_arc(
+            cx,
+            cy,
+            inner_r,
+            ArcStyle {
+                start_deg: inner_head + 180.0,
+                sweep_deg: 64.0,
+                color: argb(195, style.primary),
+                width: inner_w,
+            },
+        );
+        for sat_offset in [0.0_f32, PI] {
+            let sat_angle = -(elapsed * 196.0) * PI / 180.0 + sat_offset;
+            let sx = cx + inner_r * sat_angle.cos();
+            let sy = cy + inner_r * sat_angle.sin();
+            self.fill_circle(sx, sy, inner_w * 0.95, white_argb(235));
+        }
+
+        (tip_x, tip_y)
     }
 
     /// Draws a circular live telemetry donut gauge (Disk / Memory / CPU).
@@ -1119,17 +1224,17 @@ impl Graphics {
         }
     }
 
-    /// Draws an 8-spoke rotating radial activity spinner.
+    /// Draws an 8-spoke rotating radial activity spinner with continuous floating-point fade.
     pub fn draw_activity_spinner(&self, cx: f32, cy: f32, radius: f32, phase: f32, color: Color) {
         let spokes = 8_usize;
         let inner = radius * 0.44;
         let stroke = (radius * 0.19).clamp(1.2, 2.2);
-        let head = (phase * spokes as f32) as usize % spokes;
+        let head = phase.rem_euclid(1.0) * spokes as f32;
         for i in 0..spokes {
             let angle = (i as f32 / spokes as f32) * TAU - PI * 0.5;
-            let dist = (head + spokes - i) % spokes;
-            let fade = 1.0 - (dist as f32 / spokes as f32);
-            let alpha = (55.0 + fade * 195.0).round() as u8;
+            let dist = (head - i as f32).rem_euclid(spokes as f32);
+            let fade = (1.0 - dist / spokes as f32).powi(2);
+            let alpha = (42.0 + fade * 213.0).round() as u8;
             let x1 = cx + inner * angle.cos();
             let y1 = cy + inner * angle.sin();
             let x2 = cx + radius * angle.cos();
@@ -1165,6 +1270,157 @@ impl Graphics {
                 color,
             );
         }
+    }
+
+    /// SF-Symbol-inspired magnifying glass vector icon.
+    pub fn draw_search_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.24).clamp(1.3, 2.0);
+        let lr = r * 0.62;
+        let lx = cx - r * 0.14;
+        let ly = cy - r * 0.14;
+        self.stroke_circle(lx, ly, lr, color, stroke);
+        let d = lr * 0.72;
+        self.draw_line(lx + d, ly + d, cx + r * 0.86, cy + r * 0.86, color, stroke);
+    }
+
+    /// Crisp rounded `×` clear button icon.
+    pub fn draw_close_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.30).clamp(1.3, 1.9);
+        let d = r * 0.62;
+        self.draw_line(cx - d, cy - d, cx + d, cy + d, color, stroke);
+        self.draw_line(cx + d, cy - d, cx - d, cy + d, color, stroke);
+    }
+
+    /// Circular refresh arrow icon.
+    pub fn draw_refresh_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.24).clamp(1.3, 1.8);
+        let ar = r * 0.78;
+        self.draw_arc(
+            cx,
+            cy,
+            ar,
+            ArcStyle {
+                start_deg: -55.0,
+                sweep_deg: 280.0,
+                color,
+                width: stroke,
+            },
+        );
+        // Arrowhead at the top-right end (-55°).
+        let ang = -55.0_f32.to_radians();
+        let tx = cx + ar * ang.cos();
+        let ty = cy + ar * ang.sin();
+        self.draw_line(tx, ty, tx - r * 0.42, ty - r * 0.04, color, stroke);
+        self.draw_line(tx, ty, tx - r * 0.02, ty - r * 0.44, color, stroke);
+    }
+
+    /// Upward arrow icon for navigating to a parent folder.
+    pub fn draw_chevron_up_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.26).clamp(1.3, 1.9);
+        let top = cy - r * 0.64;
+        let bot = cy + r * 0.68;
+        self.draw_line(cx, bot, cx, top, color, stroke);
+        self.draw_line(cx, top, cx - r * 0.56, top + r * 0.56, color, stroke);
+        self.draw_line(cx, top, cx + r * 0.56, top + r * 0.56, color, stroke);
+    }
+
+    /// Minimal outline shield icon for Admin and protected system items.
+    pub fn draw_shield_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        if let Some(path) = Path::shield(cx, cy, r * 1.88)
+            && let Some(pen) = Pen::round(color, (r * 0.24).clamp(1.2, 1.8))
+        {
+            unsafe { GdipDrawPath(self.0, pen.0, path.0) };
+        }
+    }
+
+    /// Minimal geometric gear icon for Settings.
+    pub fn draw_gear_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.23).clamp(1.2, 1.7);
+        self.stroke_circle(cx, cy, r * 0.46, color, stroke);
+        for i in 0..6 {
+            let a = (i as f32 / 6.0) * TAU;
+            let (s, c) = a.sin_cos();
+            self.draw_line(
+                cx + r * 0.56 * c,
+                cy + r * 0.56 * s,
+                cx + r * 0.88 * c,
+                cy + r * 0.88 * s,
+                color,
+                stroke,
+            );
+        }
+    }
+
+    /// Crisp vector folder icon for Disk Analyzer directory rows.
+    pub fn draw_folder_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.22).clamp(1.2, 1.7);
+        let w = r * 1.72;
+        let h = r * 1.24;
+        let left = cx - w * 0.5;
+        let top = cy - h * 0.38;
+        let body = Rect::new(
+            left.round() as i32,
+            top.round() as i32,
+            w.round() as i32,
+            h.round() as i32,
+        );
+        self.fill_round_rect(
+            body,
+            (r * 0.28).max(2.0),
+            (color & 0x00ff_ffff) | (46_u32 << 24),
+        );
+        self.stroke_round_rect(body, (r * 0.28).max(2.0), color, stroke);
+        // Subtle folder top-left tab line.
+        let tab_y = top - r * 0.20;
+        self.draw_line(left + r * 0.14, top, left + r * 0.24, tab_y, color, stroke);
+        self.draw_line(
+            left + r * 0.24,
+            tab_y,
+            left + w * 0.42,
+            tab_y,
+            color,
+            stroke,
+        );
+        self.draw_line(left + w * 0.42, tab_y, left + w * 0.52, top, color, stroke);
+    }
+
+    /// Crisp vector document icon for Disk Analyzer file rows.
+    pub fn draw_file_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.22).clamp(1.2, 1.7);
+        let w = r * 1.28;
+        let h = r * 1.62;
+        let body = Rect::new(
+            (cx - w * 0.5).round() as i32,
+            (cy - h * 0.5).round() as i32,
+            w.round() as i32,
+            h.round() as i32,
+        );
+        self.fill_round_rect(
+            body,
+            (r * 0.24).max(2.0),
+            (color & 0x00ff_ffff) | (42_u32 << 24),
+        );
+        self.stroke_round_rect(body, (r * 0.24).max(2.0), color, stroke);
+        // Two clean inner text lines.
+        let lx = cx - w * 0.28;
+        let rx = cx + w * 0.28;
+        self.draw_line(lx, cy - h * 0.12, rx, cy - h * 0.12, color, stroke * 0.85);
+        self.draw_line(
+            lx,
+            cy + h * 0.16,
+            cx + w * 0.10,
+            cy + h * 0.16,
+            color,
+            stroke * 0.85,
+        );
+    }
+
+    /// Minimal rounded alert emblem for the confirmation dock.
+    pub fn draw_warning_icon(&self, cx: f32, cy: f32, r: f32, color: u32) {
+        let stroke = (r * 0.20).clamp(1.3, 1.9);
+        self.stroke_circle(cx, cy, r * 0.92, color, stroke);
+        self.draw_line(cx, cy - r * 0.44, cx, cy + r * 0.10, color, stroke * 1.1);
+        self.fill_circle(cx, cy + r * 0.44, stroke * 0.62, color);
     }
 }
 

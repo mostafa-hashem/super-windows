@@ -30,12 +30,11 @@ use crate::win::process::{self, BlockingApp};
 use crate::win::storage::{self, DriveInfo, SystemTelemetry, TelemetrySampler};
 use crate::win::{Handle, icons, shell, wide};
 
-use glass::{Animator, Canvas, Color, InvalidateRect, Rect, Theme, apply_dc_colors};
+use glass::{Animator, Canvas, Color, InvalidateRect, Rect, Theme, TickInput, apply_dc_colors};
 use native::*;
 use view::{ConfirmView, Filter, Fonts, HitId, Mode, SceneFrame, Surfaces, ViewData};
 
 const WORK_TIMER: usize = 1;
-const FRAME_TIMER: usize = 2;
 
 const SEARCH_EDIT_ID: u16 = 101;
 const DLL_EDIT_ID: u16 = 102;
@@ -131,12 +130,15 @@ struct State {
     surfaces: Surfaces,
     anim: Animator,
     frame: SceneFrame,
-    frame_timer_on: bool,
+    mouse_tracked: bool,
 
     search_edit: Control,
     dll_edit: Control,
-    search_placement: Option<Rect>,
-    dll_placement: Option<Rect>,
+    search_visible: bool,
+    search_rect: Rect,
+    dll_visible: bool,
+    dll_rect: Rect,
+    focused_edit: Option<u16>,
     search_query: String,
 
     mode: Mode,
@@ -251,15 +253,6 @@ impl State {
         }
     }
 
-    fn active_status(&self) -> &str {
-        match self.mode {
-            Mode::Apps => &self.apps_status,
-            Mode::SmartClean => &self.clean_status,
-            Mode::DiskAnalyzer => &self.disk_status,
-            Mode::SystemRepair => &self.repair_status,
-        }
-    }
-
     fn set_mode_status(&mut self, mode: Mode, text: &str) {
         match mode {
             Mode::Apps => self.apps_status = text.to_owned(),
@@ -280,80 +273,148 @@ impl State {
         unsafe { InvalidateRect(self.window, std::ptr::null(), 0) };
     }
 
+    fn wants_animation(&self) -> bool {
+        if !self.theme.motion_enabled || is_minimized(self.window) {
+            return false;
+        }
+        self.is_active_mode_scanning()
+            || self.is_hero_visible()
+            || self.action_worker.is_some()
+            || self.anim.is_settling()
+    }
+
     fn ensure_frame_timer(&mut self) {
         self.anim.set_scan(self.is_active_mode_scanning());
-        let continuous = self.is_active_mode_scanning()
-            || self.is_hero_visible()
-            || self.action_worker.is_some();
-        let active = self.theme.motion_enabled && !is_minimized(self.window);
-        if active && (continuous || !self.frame_timer_on) {
-            if !self.frame_timer_on {
-                self.anim.reset_clock();
-                unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
-                self.frame_timer_on = true;
-            }
-        } else if !active && self.frame_timer_on {
-            unsafe { KillTimer(self.window, FRAME_TIMER) };
-            self.frame_timer_on = false;
+        if self.theme.motion_enabled && !is_minimized(self.window) {
+            self.anim.reset_clock();
         }
     }
 
     fn wake_animation(&mut self) {
-        if self.theme.motion_enabled && !is_minimized(self.window) && !self.frame_timer_on {
-            self.anim.reset_clock();
-            unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
-            self.frame_timer_on = true;
+        if self.theme.motion_enabled && !is_minimized(self.window) {
+            self.anim.wake();
         }
-        self.invalidate();
+        // Only invalidate when the VSync loop is idle; active VSync frames render without double-paint.
+        if !self.wants_animation() {
+            self.invalidate();
+        }
     }
 
-    fn on_frame_timer(&mut self) {
+    fn tick_and_present(&mut self, waking: bool) {
         if !self.theme.motion_enabled || is_minimized(self.window) {
-            if self.frame_timer_on {
-                unsafe { KillTimer(self.window, FRAME_TIMER) };
-                self.frame_timer_on = false;
-            }
             return;
         }
-        let target_y = view::nav_item_rect(self.dpi, self.mode).top as f32;
-        let moving = self.anim.tick(
-            self.theme.motion_enabled,
-            self.hovered.map(HitId::key),
-            self.pressed.map(HitId::key),
-            target_y,
-        );
-        let continuous = self.is_active_mode_scanning()
-            || self.is_hero_visible()
-            || self.action_worker.is_some();
-        if moving || continuous {
-            self.invalidate();
-        } else if self.frame_timer_on {
-            unsafe { KillTimer(self.window, FRAME_TIMER) };
-            self.frame_timer_on = false;
+        if waking {
+            self.anim.reset_clock();
         }
+        self.anim.set_scan(self.is_active_mode_scanning());
+        let target_y = view::nav_item_rect(self.dpi, self.mode).top as f32;
+        let cta_mag_target = self.compute_cta_magnet_target();
+        self.anim.tick(TickInput {
+            enabled: self.theme.motion_enabled,
+            hovered: self.hovered.map(HitId::key),
+            pressed: self.pressed.map(HitId::key),
+            target_sidebar_y: target_y,
+            cta_hover: self.hovered == Some(HitId::HeroScan),
+            cta_press: self.pressed == Some(HitId::HeroScan),
+            cta_mag_target,
+        });
+        let (width, height) = client_size(self.window);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let window = self.window;
+        let mut presented = false;
+        with_window_dc(window, |target_dc| {
+            presented = self.render_into_backbuffer(target_dc, width, height);
+            if presented {
+                self.surfaces.backbuffer.present_full(target_dc);
+            }
+        });
+        if presented {
+            self.sync_edits();
+        }
+    }
+
+    fn compute_cta_magnet_target(&self) -> (f32, f32) {
+        if !self.is_hero_visible() {
+            return (0.0, 0.0);
+        }
+        let Some((cx, cy, r)) = self.frame.hero_cta_center else {
+            return (0.0, 0.0);
+        };
+        let Some((mx, my)) = self.anim.cursor_smooth() else {
+            return (0.0, 0.0);
+        };
+        let dx = mx - cx as f32;
+        let dy = my - cy as f32;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let radius = r as f32 * 1.45;
+        if dist >= radius {
+            return (0.0, 0.0);
+        }
+        let max_pull = 6.0 * (self.dpi as f32 / 96.0);
+        (
+            (dx * 0.14).clamp(-max_pull, max_pull),
+            (dy * 0.14).clamp(-max_pull, max_pull),
+        )
     }
 
     fn sync_edits(&mut self) {
-        let want_search = self.frame.search_rect;
-        if want_search != self.search_placement {
-            self.search_placement = want_search;
-            if let Some(r) = want_search {
-                self.search_edit.place(r.left, r.top, r.width(), r.height());
-                self.search_edit.show(true);
-            } else {
-                self.search_edit.show(false);
+        match self.frame.search_rect {
+            Some(r) => {
+                if !self.search_visible || self.search_rect != r {
+                    self.search_edit.place(r.left, r.top, r.width(), r.height());
+                    if !self.search_visible {
+                        self.search_edit.show(true);
+                        self.search_visible = true;
+                    }
+                    self.search_rect = r;
+                }
+            }
+            None => {
+                if self.search_visible {
+                    self.search_edit.show(false);
+                    self.search_visible = false;
+                }
+                if self.focused_edit == Some(SEARCH_EDIT_ID) {
+                    self.focused_edit = None;
+                }
             }
         }
-        let want_dll = self.frame.dll_rect;
-        if want_dll != self.dll_placement {
-            self.dll_placement = want_dll;
-            if let Some(r) = want_dll {
-                self.dll_edit.place(r.left, r.top, r.width(), r.height());
-                self.dll_edit.show(true);
-            } else {
-                self.dll_edit.show(false);
+        match self.frame.dll_rect {
+            Some(r) => {
+                if !self.dll_visible || self.dll_rect != r {
+                    self.dll_edit.place(r.left, r.top, r.width(), r.height());
+                    if !self.dll_visible {
+                        self.dll_edit.show(true);
+                        self.dll_visible = true;
+                    }
+                    self.dll_rect = r;
+                }
+            }
+            None => {
+                if self.dll_visible {
+                    self.dll_edit.show(false);
+                    self.dll_visible = false;
+                }
+                if self.focused_edit == Some(DLL_EDIT_ID) {
+                    self.focused_edit = None;
+                }
             }
         }
+    }
+
+    fn hide_edits(&mut self) {
+        if self.search_visible {
+            self.search_edit.show(false);
+            self.search_visible = false;
+        }
+        if self.dll_visible {
+            self.dll_edit.show(false);
+            self.dll_visible = false;
+        }
+        self.focused_edit = None;
     }
 
     fn confirm_text(&self) -> Option<(String, String)> {
@@ -397,27 +458,18 @@ impl State {
         })
     }
 
-    fn paint(&mut self) {
-        let (width, height) = client_size(self.window);
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        let target_y = view::nav_item_rect(self.dpi, self.mode).top as f32;
-        if !self.theme.motion_enabled {
-            self.anim.tick(
-                false,
-                self.hovered.map(HitId::key),
-                self.pressed.map(HitId::key),
-                target_y,
-            );
-        }
+    fn render_into_backbuffer(&mut self, target_dc: Handle, width: i32, height: i32) -> bool {
         let confirm_owned = self.confirm_text();
         let confirm_ref = confirm_owned.as_ref().map(|(title, detail)| ConfirmView {
             title: title.as_str(),
             detail: detail.as_str(),
         });
         let can_cancel_scan = matches!(
-            (self.mode, self.smart_scan_worker.is_some(), self.disk_scan_worker.is_some()),
+            (
+                self.mode,
+                self.smart_scan_worker.is_some(),
+                self.disk_scan_worker.is_some()
+            ),
             (Mode::SmartClean, true, _) | (Mode::DiskAnalyzer, _, true)
         );
         let review_items = self
@@ -426,6 +478,12 @@ impl State {
             .map_or(&[][..], |r| r.candidates.as_slice());
         let empty_set = HashSet::new();
         let review_checked = self.review.as_ref().map_or(&empty_set, |r| &r.checked);
+        let status: &str = match self.mode {
+            Mode::Apps => &self.apps_status,
+            Mode::SmartClean => &self.clean_status,
+            Mode::DiskAnalyzer => &self.disk_status,
+            Mode::SystemRepair => &self.repair_status,
+        };
         let data = ViewData {
             width,
             height,
@@ -433,15 +491,16 @@ impl State {
             mode: self.mode,
             elevated: self.elevated,
             telemetry: self.telemetry,
-            status: self.active_status(),
+            status,
             action_busy: self.action_worker.is_some(),
             scanning: self.is_active_mode_scanning(),
             can_cancel_scan,
             sfc_running: self.mode == Mode::SystemRepair && self.sfc_verify_worker.is_some(),
-            hovered: self.hovered,
             focused: self.focused,
             confirm: confirm_ref,
             search_query: &self.search_query,
+            search_focused: self.focused_edit == Some(SEARCH_EDIT_ID),
+            dll_focused: self.focused_edit == Some(DLL_EDIT_ID),
             apps: &self.apps,
             apps_filtered: &self.filtered,
             app_icons: &self.icons,
@@ -478,31 +537,41 @@ impl State {
             repair_category: self.repair_selected_category,
             repair_selected_row: self.repair_selected_row,
         };
+        let use_back = self.surfaces.backbuffer.ensure(target_dc, width, height);
+        self.frame = view::render_scene(
+            target_dc,
+            use_back,
+            &self.theme,
+            &self.fonts,
+            &mut self.surfaces,
+            &self.anim,
+            &data,
+        );
+        use_back
+    }
 
-        let mut new_frame = SceneFrame::default();
+    fn paint(&mut self) {
+        let (width, height) = client_size(self.window);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let target_y = view::nav_item_rect(self.dpi, self.mode).top as f32;
+        if !self.theme.motion_enabled {
+            self.anim.tick(TickInput {
+                enabled: false,
+                hovered: self.hovered.map(HitId::key),
+                pressed: self.pressed.map(HitId::key),
+                target_sidebar_y: target_y,
+                cta_hover: false,
+                cta_press: false,
+                cta_mag_target: (0.0, 0.0),
+            });
+        }
         Canvas::begin_paint(self.window, |target_dc, dirty| {
-            if self.surfaces.backbuffer.ensure(target_dc, width, height) {
-                new_frame = view::render_scene(
-                    self.surfaces.backbuffer.dc(),
-                    &self.theme,
-                    &self.fonts,
-                    &mut self.surfaces,
-                    &self.anim,
-                    &data,
-                );
+            if self.render_into_backbuffer(target_dc, width, height) {
                 self.surfaces.backbuffer.present(target_dc, dirty);
-            } else {
-                new_frame = view::render_scene(
-                    target_dc,
-                    &self.theme,
-                    &self.fonts,
-                    &mut self.surfaces,
-                    &self.anim,
-                    &data,
-                );
             }
         });
-        self.frame = new_frame;
         self.sync_edits();
     }
 
@@ -534,8 +603,7 @@ impl State {
         self.mode = new_mode;
         self.app_preview_mode = false;
         self.anim.trigger_mode_switch();
-        self.search_placement = None;
-        self.dll_placement = None;
+        self.hide_edits();
         match new_mode {
             Mode::Apps => {
                 self.populate_apps();
@@ -558,7 +626,11 @@ impl State {
     }
 
     fn handle_mouse_move(&mut self, x: i32, y: i32) {
-        track_mouse_leave(self.window);
+        if !self.mouse_tracked {
+            track_mouse_leave(self.window);
+            self.mouse_tracked = true;
+        }
+        self.anim.set_cursor(x as f32, y as f32);
         if let Some((start_y, start_scroll)) = self.dragging_scroll {
             let track = self.frame.scrollbar_track;
             let thumb = self.frame.scrollbar_thumb;
@@ -566,7 +638,7 @@ impl State {
             let max_s = self.frame.max_scroll();
             let next = start_scroll + ((y - start_y) as f32 / travel) * max_s;
             self.anim.snap_scroll(next.clamp(0.0, max_s));
-            self.invalidate();
+            self.wake_animation();
             return;
         }
         let next = self
@@ -581,6 +653,8 @@ impl State {
     }
 
     fn handle_mouse_leave(&mut self) {
+        self.mouse_tracked = false;
+        self.anim.clear_cursor();
         if self.hovered.take().is_some() {
             self.wake_animation();
         }
@@ -664,7 +738,7 @@ impl State {
             return;
         }
         let steps = -(delta as f32) / 120.0;
-        let px = steps * self.frame.row_height as f32 * 2.2;
+        let px = steps * self.frame.row_height as f32 * 2.5;
         self.anim.add_scroll(px, max_s);
         self.wake_animation();
     }
@@ -1315,7 +1389,8 @@ impl State {
                     }
                 }
                 for app in pending {
-                    if sender.send((app.id, resolver.load_local_match(&app))).is_err() {
+                    let icon = resolver.load_local_match(&app);
+                    if sender.send((app.id, icon)).is_err() {
                         break;
                     }
                 }
@@ -1382,8 +1457,8 @@ impl State {
             }
         }
         self.sort_filtered();
-        self.app_selected = selected_id
-            .and_then(|id| self.filtered.iter().position(|&i| self.apps[i].id == id));
+        self.app_selected =
+            selected_id.and_then(|id| self.filtered.iter().position(|&i| self.apps[i].id == id));
         self.anim.clamp_scroll(self.frame.max_scroll());
         self.invalidate();
     }
@@ -1806,7 +1881,11 @@ impl State {
         let Some(&idx) = self.clean_visible.get(row) else {
             return;
         };
-        let Some(path) = self.clean_items[idx].action.target_path().map(PathBuf::from) else {
+        let Some(path) = self.clean_items[idx]
+            .action
+            .target_path()
+            .map(PathBuf::from)
+        else {
             return;
         };
         self.spawn_tool(move || shell::reveal_in_explorer(&path));
@@ -2492,8 +2571,9 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
                 limits.min_track.y = 660 * state.dpi / 96;
             }
             SIZE => {
-                state.search_placement = None;
-                state.dll_placement = None;
+                // Force `sync_edits` to reposition currently visible Edit controls after resize.
+                state.search_rect = Rect::default();
+                state.dll_rect = Rect::default();
                 state.ensure_frame_timer();
                 state.invalidate();
             }
@@ -2537,13 +2617,12 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
                 state.poll_sizes();
                 state.poll_preview();
                 state.telemetry_tick = state.telemetry_tick.wrapping_add(1);
-                if state.telemetry_tick >= 18 {
+                if state.telemetry_tick >= 36 {
                     state.telemetry_tick = 0;
                     state.telemetry = state.telemetry_sampler.sample(&state.drives);
                     state.invalidate();
                 }
             }
-            TIMER if w == FRAME_TIMER => state.on_frame_timer(),
             COMMAND => match (w as u16, (w >> 16) as u16) {
                 (SEARCH_EDIT_ID, EDIT_CHANGED) => {
                     let txt = state.search_edit.read_text();
@@ -2553,12 +2632,20 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
                         state.populate_apps();
                     }
                 }
+                (id @ (SEARCH_EDIT_ID | DLL_EDIT_ID), EDIT_SETFOCUS) => {
+                    state.focused_edit = Some(id);
+                    state.wake_animation();
+                }
+                (id @ (SEARCH_EDIT_ID | DLL_EDIT_ID), EDIT_KILLFOCUS) => {
+                    if state.focused_edit == Some(id) {
+                        state.focused_edit = None;
+                        state.wake_animation();
+                    }
+                }
                 (CMD_DLL_ENTER, _) if state.mode == Mode::SystemRepair => {
                     state.lookup_dll_from_input();
                 }
-                (CMD_SEARCH_SHORTCUT, _)
-                    if state.mode == Mode::Apps && state.review.is_none() =>
-                {
+                (CMD_SEARCH_SHORTCUT, _) if state.mode == Mode::Apps && state.review.is_none() => {
                     state.search_edit.focus();
                     state.search_edit.send(0x00b1, 0, -1);
                 }
@@ -2616,7 +2703,7 @@ fn open() -> io::Result<()> {
     });
 
     let elevated = storage::is_elevated();
-    if unsafe { SetTimer(window, WORK_TIMER, 80, null_mut()) } == 0 {
+    if unsafe { SetTimer(window, WORK_TIMER, 50, null_mut()) } == 0 {
         unsafe { DestroyWindow(window) };
         return Err(io::Error::last_os_error());
     }
@@ -2634,11 +2721,14 @@ fn open() -> io::Result<()> {
         surfaces: Surfaces::default(),
         anim: Animator::default(),
         frame: SceneFrame::default(),
-        frame_timer_on: false,
+        mouse_tracked: false,
         search_edit,
         dll_edit,
-        search_placement: None,
-        dll_placement: None,
+        search_visible: false,
+        search_rect: Rect::default(),
+        dll_visible: false,
+        dll_rect: Rect::default(),
+        focused_edit: None,
         search_query: String::new(),
         mode: Mode::SmartClean,
         elevated,
@@ -2716,6 +2806,23 @@ fn open() -> io::Result<()> {
         CMD_SEARCH_SHORTCUT,
         CMD_REFRESH_SHORTCUT,
         CMD_CANCEL_SHORTCUT,
+        || {
+            STATE.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(State::wants_animation))
+                    .unwrap_or(false)
+            })
+        },
+        |waking| {
+            STATE.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(st) = guard.as_mut()
+                {
+                    st.tick_and_present(waking);
+                }
+            });
+        },
     );
 
     STATE.with(|slot| {

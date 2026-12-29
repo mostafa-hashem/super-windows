@@ -1,6 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use crate::win::{Handle, from_wide, icons, wide};
 
@@ -16,6 +17,8 @@ pub const COMMAND: u32 = 0x0111;
 pub const TIMER: u32 = 0x0113;
 pub const FONT: u32 = 0x0030;
 pub const TAB: u32 = 0x0001_0000;
+pub const EDIT_SETFOCUS: u16 = 0x0100;
+pub const EDIT_KILLFOCUS: u16 = 0x0200;
 pub const EDIT_CHANGED: u16 = 0x0300;
 pub const SETCURSOR: u32 = 0x0020;
 pub const KEYDOWN: u32 = 0x0100;
@@ -30,6 +33,9 @@ pub const CAPTURECHANGED: u32 = 0x0215;
 const TME_LEAVE: u32 = 0x0000_0002;
 const IDC_ARROW: usize = 32512;
 const IDC_HAND: usize = 32649;
+const PM_REMOVE: u32 = 0x0001;
+const WM_QUIT: u32 = 0x0012;
+const SPI_GETWORKAREA: u32 = 0x0030;
 
 #[repr(C)]
 pub struct Point {
@@ -100,12 +106,22 @@ unsafe extern "system" {
     fn IsIconic(window: Handle) -> i32;
     pub fn DestroyWindow(window: Handle) -> i32;
     fn GetMessageW(message: *mut Message, window: Handle, first: u32, last: u32) -> i32;
+    fn PeekMessageW(
+        message: *mut Message,
+        window: Handle,
+        first: u32,
+        last: u32,
+        remove: u32,
+    ) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
     pub fn DefWindowProcW(window: Handle, message: u32, w: usize, l: isize) -> isize;
     pub fn PostQuitMessage(code: i32);
     pub fn SetTimer(window: Handle, id: usize, interval: u32, callback: Handle) -> usize;
-    pub fn KillTimer(window: Handle, id: usize) -> i32;
+    fn GetDC(window: Handle) -> Handle;
+    fn ReleaseDC(window: Handle, dc: Handle) -> i32;
+    fn ValidateRect(window: Handle, rect: *const [i32; 4]) -> i32;
+    fn SystemParametersInfoW(action: u32, parameter: u32, value: Handle, win_ini: u32) -> i32;
     fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
     fn GetWindowTextW(window: Handle, text: *mut u16, length: i32) -> i32;
     fn MoveWindow(window: Handle, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
@@ -150,7 +166,62 @@ unsafe extern "system" {
         pitch: u32,
         family: *const u16,
     ) -> Handle;
+    fn EnumFontFamiliesExW(
+        hdc: Handle,
+        logfont: *const LogFontW,
+        callback: unsafe extern "system" fn(*const LogFontW, Handle, u32, isize) -> i32,
+        lparam: isize,
+        flags: u32,
+    ) -> i32;
     pub fn DeleteObject(object: Handle) -> i32;
+}
+
+#[repr(C)]
+struct LogFontW {
+    lf_height: i32,
+    lf_width: i32,
+    lf_escapement: i32,
+    lf_orientation: i32,
+    lf_weight: i32,
+    lf_italic: u8,
+    lf_underline: u8,
+    lf_strike_out: u8,
+    lf_char_set: u8,
+    lf_out_precision: u8,
+    lf_clip_precision: u8,
+    lf_quality: u8,
+    lf_pitch_and_family: u8,
+    lf_face_name: [u16; 32],
+}
+
+unsafe extern "system" fn font_enum_cb(
+    _lpelfe: *const LogFontW,
+    _lpntme: Handle,
+    _font_type: u32,
+    lparam: isize,
+) -> i32 {
+    if lparam != 0 {
+        unsafe { *(lparam as *mut bool) = true };
+    }
+    0
+}
+
+pub fn has_font_family(name: &str) -> bool {
+    let mut lf: LogFontW = unsafe { std::mem::zeroed() };
+    // DEFAULT_CHARSET (1) enumerates matching family names across scripts.
+    lf.lf_char_set = 1;
+    let encoded = wide(name);
+    let len = encoded.len().min(32);
+    lf.lf_face_name[..len].copy_from_slice(&encoded[..len]);
+    let mut found = false;
+    unsafe {
+        let dc = GetDC(null_mut());
+        if !dc.is_null() {
+            EnumFontFamiliesExW(dc, &lf, font_enum_cb, (&mut found as *mut bool) as isize, 0);
+            ReleaseDC(null_mut(), dc);
+        }
+    }
+    found
 }
 
 type SubclassProc = unsafe extern "system" fn(Handle, u32, usize, isize, usize, usize) -> isize;
@@ -259,16 +330,33 @@ pub fn create_window(
         if RegisterClassW(&class) == 0 {
             return Err(io::Error::last_os_error());
         }
+        let mut work = [0_i32; 4];
+        let min_w = 980 * dpi / 96;
+        let min_h = 660 * dpi / 96;
+        let (win_w, win_h, win_x, win_y) =
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut [i32; 4]).cast(), 0)
+                != 0
+            {
+                let work_w = (work[2] - work[0]).max(min_w);
+                let work_h = (work[3] - work[1]).max(min_h);
+                let w = (1240 * dpi / 96).min((work_w - 40).max(min_w));
+                let h = (800 * dpi / 96).min((work_h - 40).max(min_h));
+                let x = work[0] + (work_w - w) / 2;
+                let y = work[1] + (work_h - h) / 2;
+                (w, h, x, y)
+            } else {
+                (1240 * dpi / 96, 800 * dpi / 96, i32::MIN, i32::MIN)
+            };
         // WS_CLIPCHILDREN (0x0200_0000) prevents the canvas from painting over native Edit boxes.
         let window = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
             0x02cf_0000,
-            i32::MIN,
-            i32::MIN,
-            1160 * dpi / 96,
-            760 * dpi / 96,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             null_mut(),
             null_mut(),
             instance,
@@ -282,26 +370,87 @@ pub fn create_window(
     }
 }
 
-pub fn event_loop(window: Handle, search: u16, refresh: u16, cancel: u16) {
+unsafe fn dispatch_msg(window: Handle, msg: &Message, search: u16, refresh: u16, cancel: u16) {
+    if msg.msg == KEYDOWN {
+        let shortcut = match msg.w {
+            0x46 if unsafe { GetKeyState(0x11) } < 0 => Some(search),
+            0x74 => Some(refresh),
+            0x1b => Some(cancel),
+            _ => None,
+        };
+        if let Some(id) = shortcut {
+            unsafe { SendMessageW(window, COMMAND, id as usize, 0) };
+            return;
+        }
+    }
+    unsafe {
+        TranslateMessage(msg);
+        DispatchMessageW(msg);
+    }
+}
+
+/// Adaptive VSync message loop: blocks in `GetMessageW` at 0% CPU when idle,
+/// and paces frames via `DwmFlush()` when animations are active.
+/// Passes `waking = true` only on the idle -> active transition so `dt` never clamps during motion.
+pub fn event_loop(
+    window: Handle,
+    search: u16,
+    refresh: u16,
+    cancel: u16,
+    mut wants_frame: impl FnMut() -> bool,
+    mut render_frame: impl FnMut(bool),
+) {
     unsafe {
         ShowWindow(window, 1);
         let mut message = std::mem::MaybeUninit::<Message>::uninit();
-        while GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) > 0 {
-            let key = &*message.as_ptr();
-            if key.msg == KEYDOWN {
-                let shortcut = match key.w {
-                    0x46 if GetKeyState(0x11) < 0 => Some(search),
-                    0x74 => Some(refresh),
-                    0x1b => Some(cancel),
-                    _ => None,
-                };
-                if let Some(id) = shortcut {
-                    SendMessageW(window, COMMAND, id as usize, 0);
-                    continue;
+        let mut was_animating = false;
+        loop {
+            if !wants_frame() {
+                was_animating = false;
+                if GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) <= 0 {
+                    break;
                 }
+                let msg = message.assume_init_ref();
+                dispatch_msg(window, msg, search, refresh, cancel);
+                continue;
             }
-            TranslateMessage(message.as_ptr());
-            DispatchMessageW(message.as_ptr());
+            let mut quit = false;
+            while PeekMessageW(message.as_mut_ptr(), null_mut(), 0, 0, PM_REMOVE) != 0 {
+                let msg = message.assume_init_ref();
+                if msg.msg == WM_QUIT {
+                    quit = true;
+                    break;
+                }
+                dispatch_msg(window, msg, search, refresh, cancel);
+            }
+            if quit {
+                break;
+            }
+            if wants_frame() {
+                let waking = !was_animating;
+                was_animating = true;
+                render_frame(waking);
+                let t0 = Instant::now();
+                let synced = super::glass::flush_dwm();
+                // Safety guard for RDP / headless environments where DwmFlush returns instantly.
+                if !synced || t0.elapsed() < Duration::from_millis(2) {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            } else {
+                was_animating = false;
+            }
+        }
+    }
+}
+
+/// Acquires the client window DC for direct VSync presentation and marks the window valid.
+pub fn with_window_dc(window: Handle, draw: impl FnOnce(Handle)) {
+    unsafe {
+        let dc = GetDC(window);
+        if !dc.is_null() {
+            draw(dc);
+            ReleaseDC(window, dc);
+            ValidateRect(window, null());
         }
     }
 }
@@ -404,7 +553,7 @@ pub fn client_size(window: Handle) -> (i32, i32) {
     (rectangle[2], rectangle[3])
 }
 
-pub fn font(dpi: i32, points: i32, weight: i32) -> Handle {
+pub fn font_with_face(dpi: i32, points: i32, weight: i32, face: &str) -> Handle {
     unsafe {
         CreateFontW(
             -points * dpi / 72,
@@ -420,7 +569,7 @@ pub fn font(dpi: i32, points: i32, weight: i32) -> Handle {
             0,
             5,
             0,
-            wide("Segoe UI").as_ptr(),
+            wide(face).as_ptr(),
         )
     }
 }

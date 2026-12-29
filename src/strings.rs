@@ -8,7 +8,7 @@ use crate::repair::{
 use crate::win::process::BlockingApp;
 
 pub const TITLE: &str = "Super Windows";
-pub const BRAND_SUBTITLE: &str = "Care for your PC";
+pub const SIDEBAR_OVERVIEW: &str = "OVERVIEW";
 pub const SIDEBAR_TOOLS: &str = "TOOLS";
 pub const MODE_APPS: &str = "Apps";
 pub const MODE_CLEAN: &str = "Smart Clean";
@@ -21,8 +21,7 @@ pub const EYEBROW_ANALYZER: &str = "SPACE LENS";
 pub const EYEBROW_REPAIR: &str = "SYSTEM REPAIR";
 
 pub const HERO_TITLE_CLEAN: &str = "Everything your PC needs, in one scan";
-pub const HERO_SUB_CLEAN: &str =
-    "System junk, GPU and browser caches, dev build artifacts, and duplicate archives — checked safely.";
+pub const HERO_SUB_CLEAN: &str = "System junk, GPU and browser caches, dev build artifacts, and duplicate archives — checked safely.";
 pub const HERO_TITLE_DISK: &str = "See what's taking up your disk";
 pub const HERO_SUB_DISK: &str =
     "Fast parallel storage breakdown without following junctions or reparse points.";
@@ -50,7 +49,6 @@ pub const INFO_ONLY_BADGE: &str = "Info only";
 pub const LOCAL_DISK_LABEL: &str = "Local Disk";
 
 pub const SEARCH: &str = "Search installed apps…";
-pub const CLEAR_SEARCH: &str = "Clear";
 pub const ALL: &str = "All";
 pub const DESKTOP: &str = "Desktop";
 pub const STORE: &str = "Store";
@@ -151,23 +149,38 @@ const MODE_DIRECT_SHORT: &str = "Direct delete";
 pub const CLEAN_SCAN_STAGES: [(&str, &str); 5] = [
     ("System & Temp", "Checking temp folders and Recycle Bin"),
     ("App & GPU Caches", "Inspecting browser and shader caches"),
-    ("Developer Caches", "Scanning Gradle, Pub, npm, pip, and NuGet"),
+    (
+        "Developer Caches",
+        "Scanning Gradle, Pub, npm, pip, and NuGet",
+    ),
     ("Project Build Junk", "Locating regenerable build artifacts"),
-    ("Duplicate Archives", "Matching archives to extracted folders"),
+    (
+        "Duplicate Archives",
+        "Matching archives to extracted folders",
+    ),
 ];
 
 pub const DISK_SCAN_STAGES: [(&str, &str); 4] = [
     ("Drive Layout", "Reading fixed volume capacity"),
     ("Folder Tree", "Walking top-level directories safely"),
-    ("Parallel Sizing", "Measuring nested folders without reparse loops"),
+    (
+        "Parallel Sizing",
+        "Measuring nested folders without reparse loops",
+    ),
     ("Largest Files", "Ranking biggest space consumers"),
 ];
 
 pub const REPAIR_SCAN_STAGES: [(&str, &str); 4] = [
     ("VC++ Runtimes", "Checking 2005–2022 redistributables"),
-    ("DirectX & Gaming", "Verifying D3DX, XInput, and XAudio DLLs"),
+    (
+        "DirectX & Gaming",
+        "Verifying D3DX, XInput, and XAudio DLLs",
+    ),
     (".NET & WebView2", "Inspecting installed runtime frameworks"),
-    ("Core System DLLs", "Checking Windows system library presence"),
+    (
+        "Core System DLLs",
+        "Checking Windows system library presence",
+    ),
 ];
 
 pub const APPS_SCAN_STAGES: [(&str, &str); 3] = [
@@ -205,8 +218,16 @@ pub fn telemetry_disk_sub(free_bytes: u64) -> String {
     format!("{} free", format_bytes(free_bytes))
 }
 
-pub fn telemetry_memory_sub(used_bytes: u64) -> String {
-    format!("{} used", format_bytes(used_bytes))
+pub fn telemetry_memory_sub(used_bytes: u64, total_bytes: u64) -> String {
+    if total_bytes > 0 {
+        format!(
+            "{} / {}",
+            format_bytes(used_bytes),
+            format_bytes(total_bytes)
+        )
+    } else {
+        format!("{} used", format_bytes(used_bytes))
+    }
 }
 
 pub fn telemetry_cpu_sub(load_percent: u8) -> String {
@@ -342,10 +363,7 @@ pub fn smart_clean_result(
             parts.push(format!("{skipped_locked} in-use skipped"));
         } else {
             let names: Vec<&str> = locking_apps.iter().map(|app| app.name.as_str()).collect();
-            parts.push(format!(
-                "{skipped_locked} locked ({})",
-                names.join(", ")
-            ));
+            parts.push(format!("{skipped_locked} locked ({})", names.join(", ")));
         }
     }
     if failed > 0 {
@@ -386,14 +404,21 @@ pub fn analyzer_details(
     entry_count: usize,
     showing_files: bool,
 ) -> String {
-    let label = if showing_files { "large file(s)" } else { "item(s)" };
+    let label = if showing_files {
+        "large file(s)"
+    } else {
+        "item(s)"
+    };
     match free_bytes {
         Some(free) => format!(
             "Scanned {}  •  {} free  •  {entry_count} {label}",
             format_bytes(scanned_bytes),
             format_bytes(free)
         ),
-        None => format!("Scanned {}  •  {entry_count} {label}", format_bytes(scanned_bytes)),
+        None => format!(
+            "Scanned {}  •  {entry_count} {label}",
+            format_bytes(scanned_bytes)
+        ),
     }
 }
 
