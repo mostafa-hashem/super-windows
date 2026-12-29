@@ -11,37 +11,25 @@ pub const MIN_MAX: u32 = 0x0024;
 pub const PAINT: u32 = 0x000f;
 pub const ERASE: u32 = 0x0014;
 pub const SETTINGS_CHANGED: u32 = 0x001a;
-pub const DRAW_ITEM: u32 = 0x002b;
 pub const COLOR_EDIT: u32 = 0x0133;
-pub const COLOR_LIST: u32 = 0x0134;
-pub const COLOR_BTN: u32 = 0x0135;
-pub const COLOR_STATIC: u32 = 0x0138;
 pub const COMMAND: u32 = 0x0111;
 pub const TIMER: u32 = 0x0113;
 pub const FONT: u32 = 0x0030;
 pub const TAB: u32 = 0x0001_0000;
-pub const SCROLL_Y: u32 = 0x0020_0000;
-pub const LIST_NOTIFY: u32 = 1;
-pub const LIST_CHANGED: u16 = 1;
-pub const LIST_DBLCLK: u16 = 2;
 pub const EDIT_CHANGED: u16 = 0x0300;
-pub const BUTTON_CLICKED: u16 = 0;
-pub const SELECTED: u32 = 1;
-pub const DISABLED: u32 = 4;
-pub const FOCUSED: u32 = 0x10;
+pub const SETCURSOR: u32 = 0x0020;
+pub const KEYDOWN: u32 = 0x0100;
+pub const MOUSEMOVE: u32 = 0x0200;
+pub const LBUTTONDOWN: u32 = 0x0201;
+pub const LBUTTONUP: u32 = 0x0202;
+pub const LBUTTONDBLCLK: u32 = 0x0203;
+pub const MOUSEWHEEL: u32 = 0x020a;
+pub const MOUSELEAVE: u32 = 0x02a3;
+pub const CAPTURECHANGED: u32 = 0x0215;
 
-#[repr(C)]
-pub struct DrawItem {
-    kind: u32,
-    pub id: u32,
-    pub index: u32,
-    action: u32,
-    pub state: u32,
-    pub control: Handle,
-    pub dc: Handle,
-    pub bounds: super::glass::Rect,
-    data: usize,
-}
+const TME_LEAVE: u32 = 0x0000_0002;
+const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
 
 #[repr(C)]
 pub struct Point {
@@ -83,6 +71,14 @@ struct Message {
     private: u32,
 }
 
+#[repr(C)]
+struct TrackMouseEventInfo {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: Handle,
+    dw_hover_time: u32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassW(class: *const WindowClass) -> u16;
@@ -106,7 +102,6 @@ unsafe extern "system" {
     fn GetMessageW(message: *mut Message, window: Handle, first: u32, last: u32) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
-    fn IsDialogMessageW(window: Handle, message: *mut Message) -> i32;
     pub fn DefWindowProcW(window: Handle, message: u32, w: usize, l: isize) -> isize;
     pub fn PostQuitMessage(code: i32);
     pub fn SetTimer(window: Handle, id: usize, interval: u32, callback: Handle) -> usize;
@@ -114,33 +109,20 @@ unsafe extern "system" {
     fn SetWindowTextW(window: Handle, text: *const u16) -> i32;
     fn GetWindowTextW(window: Handle, text: *mut u16, length: i32) -> i32;
     fn MoveWindow(window: Handle, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
-    fn EnableWindow(window: Handle, enable: i32) -> i32;
-    fn IsWindowEnabled(window: Handle) -> i32;
     fn LoadCursorW(instance: Handle, cursor: *const u16) -> Handle;
+    fn SetCursor(cursor: Handle) -> Handle;
     fn MessageBoxW(window: Handle, message: *const u16, caption: *const u16, style: u32) -> i32;
     fn SetProcessDPIAware() -> i32;
     fn GetDpiForSystem() -> u32;
     fn SetFocus(window: Handle) -> Handle;
     fn SendMessageW(window: Handle, message: u32, w: usize, l: isize) -> isize;
     fn GetClientRect(window: Handle, rectangle: *mut [i32; 4]) -> i32;
-    fn GetCursorPos(point: *mut Point) -> i32;
-    fn WindowFromPoint(point: Point) -> Handle;
     fn GetWindowTextLengthW(window: Handle) -> i32;
-    fn ShowScrollBar(window: Handle, bar: i32, show: i32) -> i32;
     fn GetKeyState(key: i32) -> i16;
     fn GetParent(window: Handle) -> Handle;
-    fn FillRect(dc: Handle, rect: *const super::glass::Rect, brush: Handle) -> i32;
-    fn RedrawWindow(
-        window: Handle,
-        rect: *const super::glass::Rect,
-        region: Handle,
-        flags: u32,
-    ) -> i32;
-}
-
-#[link(name = "uxtheme")]
-unsafe extern "system" {
-    fn SetWindowTheme(window: Handle, application: *const u16, sublist: *const u16) -> i32;
+    fn TrackMouseEvent(info: *mut TrackMouseEventInfo) -> i32;
+    fn SetCapture(window: Handle) -> Handle;
+    fn ReleaseCapture() -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -168,8 +150,6 @@ unsafe extern "system" {
         pitch: u32,
         family: *const u16,
     ) -> Handle;
-    fn CreateSolidBrush(color: super::glass::Color) -> Handle;
-    fn GetStockObject(index: i32) -> Handle;
     pub fn DeleteObject(object: Handle) -> i32;
 }
 
@@ -195,7 +175,6 @@ struct CommonControls {
 
 pub fn enable_dark_mode_app() {
     // Windows 10 1903+ exposes SetPreferredAppMode at uxtheme.dll ordinal 135.
-    // Value 2 (ForceDark) keeps native scrollbars dark on dark-mode apps.
     unsafe {
         let module = LoadLibraryW(wide("uxtheme.dll").as_ptr());
         if module.is_null() {
@@ -209,24 +188,14 @@ pub fn enable_dark_mode_app() {
     }
 }
 
-pub fn set_list_background(control: Control, color: super::glass::Color) {
-    // Subclass ID 1 stores the exact COLORREF directly in ref_data so WM_ERASEBKGND
-    // never depends on RefCell borrows and can never flash white.
+pub fn set_edit_input(control: Control, enter_cmd: u16, esc_cmd: u16) {
+    let packed = (enter_cmd as usize) | ((esc_cmd as usize) << 16);
     unsafe {
-        SetWindowSubclass(control.0, dark_bg_subclass, 1, color as usize);
+        SetWindowSubclass(control.0, edit_input_subclass, 1, packed);
     }
 }
 
-pub fn set_list_input(control: Control, check_cmd: u16, enter_cmd: u16, hit_width: i32) {
-    // Pack check command (bits 0..16), enter command (bits 16..32), and hit width (bits 32..48).
-    let packed =
-        (check_cmd as usize) | ((enter_cmd as usize) << 16) | ((hit_width.max(0) as usize) << 32);
-    unsafe {
-        SetWindowSubclass(control.0, list_input_subclass, 2, packed);
-    }
-}
-
-unsafe extern "system" fn dark_bg_subclass(
+unsafe extern "system" fn edit_input_subclass(
     window: Handle,
     msg: u32,
     w: usize,
@@ -234,79 +203,22 @@ unsafe extern "system" fn dark_bg_subclass(
     _id: usize,
     ref_data: usize,
 ) -> isize {
-    if msg == ERASE {
-        let color = ref_data as super::glass::Color;
-        let mut rect = super::glass::Rect::new(0, 0, 0, 0);
-        // Fill the entire client area directly with the theme brush.
-        unsafe {
-            let mut raw = [0_i32; 4];
-            if GetClientRect(window, &mut raw) != 0 {
-                rect.left = raw[0];
-                rect.top = raw[1];
-                rect.right = raw[2];
-                rect.bottom = raw[3];
+    let enter_cmd = (ref_data & 0xffff) as u16;
+    let esc_cmd = ((ref_data >> 16) & 0xffff) as u16;
+    if msg == KEYDOWN {
+        if w == 0x0d && enter_cmd != 0 {
+            unsafe {
+                let parent = GetParent(window);
+                SendMessageW(parent, COMMAND, enter_cmd as usize, 0);
             }
-            let brush = CreateSolidBrush(color);
-            FillRect(w as Handle, &rect, brush);
-            DeleteObject(brush);
+            return 0;
         }
-        return 1;
-    }
-    unsafe { DefSubclassProc(window, msg, w, l) }
-}
-
-unsafe extern "system" fn list_input_subclass(
-    window: Handle,
-    msg: u32,
-    w: usize,
-    l: isize,
-    _id: usize,
-    ref_data: usize,
-) -> isize {
-    const WM_KEYDOWN: u32 = 0x0100;
-    const WM_LBUTTONDOWN: u32 = 0x0201;
-    const LB_GETCURSEL: u32 = 0x0188;
-    const LB_SETCURSEL: u32 = 0x0186;
-    const LB_ITEMFROMPOINT: u32 = 0x01a9;
-    let check_cmd = (ref_data & 0xffff) as u16;
-    let enter_cmd = ((ref_data >> 16) & 0xffff) as u16;
-    let hit_width = ((ref_data >> 32) & 0xffff) as i32;
-
-    if msg == WM_LBUTTONDOWN && check_cmd != 0 {
-        let x = (l as i16) as i32;
-        if x <= hit_width {
+        if w == 0x1b && esc_cmd != 0 {
             unsafe {
-                let res = SendMessageW(window, LB_ITEMFROMPOINT, 0, l) as u32;
-                let outside = (res >> 16) != 0;
-                let idx = (res & 0xffff) as usize;
-                if !outside {
-                    SetFocus(window);
-                    SendMessageW(window, LB_SETCURSEL, idx, 0);
-                    let parent = GetParent(window);
-                    SendMessageW(parent, COMMAND, check_cmd as usize, idx as isize);
-                    return 0;
-                }
+                let parent = GetParent(window);
+                SendMessageW(parent, COMMAND, esc_cmd as usize, 0);
             }
-        }
-    } else if msg == WM_KEYDOWN {
-        if w == 0x20 && check_cmd != 0 {
-            unsafe {
-                let idx = SendMessageW(window, LB_GETCURSEL, 0, 0);
-                if idx >= 0 {
-                    let parent = GetParent(window);
-                    SendMessageW(parent, COMMAND, check_cmd as usize, idx);
-                    return 0;
-                }
-            }
-        } else if w == 0x0d && enter_cmd != 0 {
-            unsafe {
-                let idx = SendMessageW(window, LB_GETCURSEL, 0, 0);
-                if idx >= 0 {
-                    let parent = GetParent(window);
-                    SendMessageW(parent, COMMAND, enter_cmd as usize, idx);
-                    return 0;
-                }
-            }
+            return 0;
         }
     }
     unsafe { DefSubclassProc(window, msg, w, l) }
@@ -319,7 +231,7 @@ pub fn create_window(
 ) -> io::Result<(Handle, i32)> {
     let class_name = wide(class_name);
     let title = wide(title);
-    // The message loop and all window handles are owned by this thread.
+    // The message loop and window handle are owned exclusively by this thread.
     unsafe {
         SetProcessDPIAware();
         let dpi = GetDpiForSystem().max(96) as i32;
@@ -331,14 +243,15 @@ pub fn create_window(
             return Err(io::Error::last_os_error());
         }
         let instance = GetModuleHandleW(null());
+        // CS_DBLCLKS (0x0008) enables WM_LBUTTONDBLCLK on the unified canvas.
         let class = WindowClass {
-            style: 0x0003,
+            style: 0x000b,
             procedure,
             class_extra: 0,
             window_extra: 0,
             instance,
             icon: icons::brand(32 * dpi / 96),
-            cursor: LoadCursorW(null_mut(), std::ptr::without_provenance(32512)),
+            cursor: LoadCursorW(null_mut(), std::ptr::without_provenance(IDC_ARROW)),
             background: null_mut(),
             menu: null(),
             name: class_name.as_ptr(),
@@ -346,15 +259,16 @@ pub fn create_window(
         if RegisterClassW(&class) == 0 {
             return Err(io::Error::last_os_error());
         }
+        // WS_CLIPCHILDREN (0x0200_0000) prevents the canvas from painting over native Edit boxes.
         let window = CreateWindowExW(
-            0x1_0000,
+            0,
             class_name.as_ptr(),
             title.as_ptr(),
             0x02cf_0000,
             i32::MIN,
             i32::MIN,
             1160 * dpi / 96,
-            788 * dpi / 96,
+            760 * dpi / 96,
             null_mut(),
             null_mut(),
             instance,
@@ -369,13 +283,12 @@ pub fn create_window(
 }
 
 pub fn event_loop(window: Handle, search: u16, refresh: u16, cancel: u16) {
-    // GetMessageW initializes the structure before IsDialogMessageW can handle Tab navigation.
     unsafe {
         ShowWindow(window, 1);
         let mut message = std::mem::MaybeUninit::<Message>::uninit();
         while GetMessageW(message.as_mut_ptr(), null_mut(), 0, 0) > 0 {
             let key = &*message.as_ptr();
-            if key.msg == 0x0100 {
+            if key.msg == KEYDOWN {
                 let shortcut = match key.w {
                     0x46 if GetKeyState(0x11) < 0 => Some(search),
                     0x74 => Some(refresh),
@@ -387,10 +300,8 @@ pub fn event_loop(window: Handle, search: u16, refresh: u16, cancel: u16) {
                     continue;
                 }
             }
-            if IsDialogMessageW(window, message.as_mut_ptr()) == 0 {
-                TranslateMessage(message.as_ptr());
-                DispatchMessageW(message.as_ptr());
-            }
+            TranslateMessage(message.as_ptr());
+            DispatchMessageW(message.as_ptr());
         }
     }
 }
@@ -399,20 +310,12 @@ pub fn event_loop(window: Handle, search: u16, refresh: u16, cancel: u16) {
 pub struct Control(pub Handle);
 
 impl Control {
-    pub fn new(
-        window: Handle,
-        class: &str,
-        text: &str,
-        style: u32,
-        ex: u32,
-        id: u16,
-    ) -> io::Result<Self> {
-        // Creation copies both strings; the parent owns the child HWND lifetime.
+    pub fn new(window: Handle, class: &str, style: u32, id: u16) -> io::Result<Self> {
         let handle = unsafe {
             CreateWindowExW(
-                ex,
+                0,
                 wide(class).as_ptr(),
-                wide(text).as_ptr(),
+                wide("").as_ptr(),
                 0x5000_0000 | style,
                 0,
                 0,
@@ -432,19 +335,15 @@ impl Control {
     }
 
     pub fn send(self, message: u32, w: usize, l: isize) -> isize {
-        // SendMessageW uses passed pointers synchronously for the control messages here.
         unsafe { SendMessageW(self.0, message, w, l) }
     }
 
     pub fn place(self, x: i32, y: i32, width: i32, height: i32) {
-        unsafe { MoveWindow(self.0, x, y, width.max(1), height.max(1), 0) };
+        unsafe { MoveWindow(self.0, x, y, width.max(1), height.max(1), 1) };
     }
 
     pub fn text(self, text: &str) {
-        unsafe {
-            SetWindowTextW(self.0, wide(text).as_ptr());
-            super::glass::InvalidateRect(self.0, null(), 0);
-        }
+        unsafe { SetWindowTextW(self.0, wide(text).as_ptr()) };
     }
 
     pub fn read_text(self) -> String {
@@ -454,15 +353,6 @@ impl Control {
         from_wide(&buffer).to_string_lossy().into_owned()
     }
 
-    pub fn enable(self, enabled: bool) {
-        unsafe {
-            if (IsWindowEnabled(self.0) != 0) != enabled {
-                EnableWindow(self.0, i32::from(enabled));
-                super::glass::InvalidateRect(self.0, null(), 0);
-            }
-        }
-    }
-
     pub fn focus(self) {
         unsafe { SetFocus(self.0) };
     }
@@ -470,29 +360,38 @@ impl Control {
     pub fn show(self, visible: bool) {
         unsafe { ShowWindow(self.0, if visible { 5 } else { 0 }) };
     }
+}
 
-    pub fn dark_scrollbar(self, dark: bool) {
-        let theme = wide(if dark {
-            "DarkMode_Explorer"
-        } else {
-            "Explorer"
-        });
-        unsafe { SetWindowTheme(self.0, theme.as_ptr(), null()) };
-    }
+pub fn set_window_focus(window: Handle) {
+    unsafe { SetFocus(window) };
+}
 
-    pub fn hide_horizontal_bar(self) {
-        unsafe { ShowScrollBar(self.0, 0, 0) };
+pub fn track_mouse_leave(window: Handle) {
+    let mut info = TrackMouseEventInfo {
+        cb_size: std::mem::size_of::<TrackMouseEventInfo>() as u32,
+        dw_flags: TME_LEAVE,
+        hwnd_track: window,
+        dw_hover_time: 0,
+    };
+    unsafe { TrackMouseEvent(&mut info) };
+}
+
+pub fn set_cursor_hand(hand: bool) {
+    let id = if hand { IDC_HAND } else { IDC_ARROW };
+    unsafe {
+        let cursor = LoadCursorW(null_mut(), std::ptr::without_provenance(id));
+        if !cursor.is_null() {
+            SetCursor(cursor);
+        }
     }
 }
 
-pub fn hovered_window() -> Handle {
-    let mut point = Point { x: 0, y: 0 };
-    unsafe {
-        if GetCursorPos(&mut point) == 0 {
-            return null_mut();
-        }
-        WindowFromPoint(point)
-    }
+pub fn set_capture(window: Handle) {
+    unsafe { SetCapture(window) };
+}
+
+pub fn release_capture() {
+    unsafe { ReleaseCapture() };
 }
 
 pub fn is_minimized(window: Handle) -> bool {
@@ -531,7 +430,6 @@ pub fn message(owner: Handle, heading: &str, text: &str) {
 }
 
 pub fn confirm_dialog(owner: Handle, heading: &str, text: &str) -> bool {
-    // MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100); returns IDYES (6).
     unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide(heading).as_ptr(), 0x0134) == 6 }
 }
 
@@ -543,23 +441,11 @@ pub enum ThreeWay {
 }
 
 pub fn confirm_yes_no_cancel(owner: Handle, heading: &str, text: &str) -> ThreeWay {
-    // MB_YESNOCANCEL (0x03) | MB_ICONQUESTION (0x20); returns IDYES (6) or IDNO (7).
     match unsafe { MessageBoxW(owner, wide(text).as_ptr(), wide(heading).as_ptr(), 0x0023) } {
         6 => ThreeWay::Yes,
         7 => ThreeWay::No,
         _ => ThreeWay::Cancel,
     }
-}
-
-pub fn hollow_brush() -> Handle {
-    // Stock object 5 is NULL_BRUSH (HOLLOW_BRUSH), valid for the process lifetime.
-    unsafe { GetStockObject(5) }
-}
-
-pub fn redraw_all(window: Handle) {
-    // RDW_INVALIDATE (0x01) | RDW_ALLCHILDREN (0x80), strictly asynchronous so
-    // WM_PAINT and WM_DRAWITEM never fire re-entrantly while STATE is mutably borrowed.
-    unsafe { RedrawWindow(window, null(), null_mut(), 0x0081) };
 }
 
 #[link(name = "comdlg32")]
@@ -616,9 +502,4 @@ pub fn pick_executable(owner: Handle) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-pub fn listbox_selected(list: Control) -> Option<usize> {
-    let row = list.send(0x0188, 0, 0);
-    usize::try_from(row).ok()
 }

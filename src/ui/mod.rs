@@ -1,6 +1,7 @@
 mod gdiplus;
 mod glass;
 mod native;
+mod surface;
 mod view;
 
 use std::cell::RefCell;
@@ -18,72 +19,41 @@ use crate::app_icons::Resolver;
 use crate::cleaner::{
     self, CleanAction, CleanCategory, CleanItem, CleanOutcome, DeleteMode, PathProtection,
 };
-use crate::cleanup::{
-    self, AppSizeReport, AppSizeScanner, Candidate, CleanupResult, Kind, Plan, PreviewItem,
-};
+use crate::cleanup::{self, AppSizeReport, AppSizeScanner, Candidate, CleanupResult, Kind, Plan};
 use crate::inventory::{self, App, Catalog, Identity, UninstallResult, Uninstaller};
 use crate::repair::{
-    self, FolderScanResult, RepairCategory, RepairItem, RepairOutcome, RepairScanReport,
-    SfcVerifyReport,
+    self, FolderScanResult, RepairAction, RepairCategory, RepairItem, RepairOutcome,
+    RepairScanReport, SfcVerifyReport,
 };
 use crate::strings as copy;
 use crate::win::process::{self, BlockingApp};
 use crate::win::storage::{self, DriveInfo, SystemTelemetry, TelemetrySampler};
 use crate::win::{Handle, icons, shell, wide};
 
-use glass::{Color, InvalidateRect, Motion, Theme, apply_dc_colors};
+use glass::{Animator, Canvas, Color, InvalidateRect, Rect, Theme, apply_dc_colors};
 use native::*;
-use view::*;
+use view::{ConfirmView, Filter, Fonts, HitId, Mode, SceneFrame, Surfaces, ViewData};
 
 const WORK_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
-const HOVER_TIMER: usize = 3;
-const SEARCH_SHORTCUT: u16 = 115;
 
-struct ControlColors {
-    edits: [Handle; 2],
-    rail_lists: [Handle; 4],
-    surface_lists: [Handle; 4],
+const SEARCH_EDIT_ID: u16 = 101;
+const DLL_EDIT_ID: u16 = 102;
+const CMD_SEARCH_SHORTCUT: u16 = 201;
+const CMD_REFRESH_SHORTCUT: u16 = 202;
+const CMD_CANCEL_SHORTCUT: u16 = 203;
+const CMD_DLL_ENTER: u16 = 204;
+
+struct EditColors {
+    search: Handle,
+    dll: Handle,
     text: Color,
     field: Color,
-    rail: Color,
-    surface: Color,
     field_brush: Handle,
-    rail_brush: Handle,
-    surface_brush: Handle,
-    hollow_brush: Handle,
-}
-
-impl ControlColors {
-    fn from_state(controls: &Controls, theme: &Theme) -> Self {
-        Self {
-            edits: [controls.search.0, controls.repair_dll_input.0],
-            rail_lists: [
-                controls.apps.0,
-                controls.clean_cats.0,
-                controls.disk_drives.0,
-                controls.repair_cats.0,
-            ],
-            surface_lists: [
-                controls.leftovers.0,
-                controls.clean_list.0,
-                controls.disk_list.0,
-                controls.repair_list.0,
-            ],
-            text: theme.text,
-            field: theme.field,
-            rail: theme.rail,
-            surface: theme.surface,
-            field_brush: theme.field_brush,
-            rail_brush: theme.rail_brush,
-            surface_brush: theme.surface_brush,
-            hollow_brush: hollow_brush(),
-        }
-    }
 }
 
 thread_local! {
-    static COLORS: RefCell<Option<ControlColors>> = const { RefCell::new(None) };
+    static COLORS: RefCell<Option<EditColors>> = const { RefCell::new(None) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -140,28 +110,10 @@ impl FallbackIcons {
             installer: icons::Icon::stock(icons::StockKind::Installer, size),
         }
     }
-
-    fn for_app(&self, app: &App) -> Option<&icons::Icon> {
-        match app.uninstaller {
-            Uninstaller::Msi(_) => self.installer.as_ref().or(self.application.as_ref()),
-            _ => self.application.as_ref(),
-        }
-    }
 }
 
 fn icon_size(dpi: i32) -> u16 {
     (32 * dpi / 96).clamp(16, 256) as u16
-}
-
-fn populate_owner_listbox(list: Control, count: usize) {
-    let dummy = wide("");
-    list.send(0x000b, 0, 0);
-    list.send(0x0184, 0, 0);
-    for _ in 0..count {
-        list.send(0x0180, 0, dummy.as_ptr() as isize);
-    }
-    list.send(0x000b, 1, 0);
-    unsafe { InvalidateRect(list.0, std::ptr::null(), 1) };
 }
 
 type SizeWorker = (Arc<AtomicBool>, Receiver<(Identity, AppSizeReport)>);
@@ -174,15 +126,25 @@ type PreviewWorker = (
 struct State {
     window: Handle,
     dpi: i32,
-    controls: Controls,
     fonts: Fonts,
     theme: Theme,
-    motion: Motion,
+    surfaces: Surfaces,
+    anim: Animator,
+    frame: SceneFrame,
+    frame_timer_on: bool,
+
+    search_edit: Control,
+    dll_edit: Control,
+    search_placement: Option<Rect>,
+    dll_placement: Option<Rect>,
+    search_query: String,
+
     mode: Mode,
     elevated: bool,
-    filter: Filter,
-    hovered: Handle,
-    previous_hovered: Handle,
+    hovered: Option<HitId>,
+    pressed: Option<HitId>,
+    focused: Option<HitId>,
+    dragging_scroll: Option<(i32, f32)>,
     fallback_icons: FallbackIcons,
 
     // Per-mode status strings
@@ -202,42 +164,45 @@ struct State {
     tool_error_tx: Sender<io::Error>,
     tool_error_rx: Receiver<io::Error>,
 
-    // Apps mode state
+    // Apps mode
     apps: Vec<App>,
     icons: HashMap<Identity, icons::Icon>,
     icon_worker: Option<Receiver<(Identity, Option<icons::Icon>)>>,
     app_sizes: HashMap<Identity, AppSizeReport>,
     size_worker: Option<SizeWorker>,
+    app_filter: Filter,
     sort_by_size: bool,
     filtered: Vec<usize>,
+    app_selected: Option<usize>,
+    app_preview_mode: bool,
     preview_app: Option<Identity>,
-    preview_report: Option<AppSizeReport>,
-    preview_items: Vec<PreviewItem>,
+    preview_items: Vec<cleanup::PreviewItem>,
     preview_loading: bool,
     preview_worker: Option<PreviewWorker>,
     review: Option<Review>,
 
-    // Smart Clean mode state
+    // Smart Clean mode
     clean_items: Vec<CleanItem>,
     clean_checked: HashSet<String>,
-    clean_category_rows: Vec<CleanCategoryRow>,
     clean_selected_category: Option<CleanCategory>,
     clean_visible: Vec<usize>,
+    clean_selected_row: Option<usize>,
     clean_scanned: bool,
     clean_mode: DeleteMode,
 
-    // Disk Analyzer mode state
+    // Disk Analyzer mode
     drives: Vec<DriveInfo>,
     selected_drive: usize,
     snapshot: Option<AnalyzerSnapshot>,
     showing_files: bool,
+    disk_selected_row: Option<usize>,
 
-    // System Repair mode state
+    // System Repair mode
     repair_items: Vec<RepairItem>,
     repair_checked: HashSet<String>,
-    repair_category_rows: Vec<RepairCategoryRow>,
     repair_selected_category: Option<RepairCategory>,
     repair_visible: Vec<usize>,
+    repair_selected_row: Option<usize>,
     repair_scanned: bool,
     repair_scanned_count: usize,
 
@@ -273,68 +238,16 @@ impl State {
         }
     }
 
-    fn active_has_rows(&self) -> bool {
-        match self.mode {
-            Mode::Apps => {
-                if let Some(review) = &self.review {
-                    !review.candidates.is_empty()
-                } else {
-                    !self.preview_items.is_empty()
-                }
-            }
-            Mode::SmartClean => !self.clean_visible.is_empty(),
-            Mode::DiskAnalyzer => !self.analyzer_rows().is_empty(),
-            Mode::SystemRepair => !self.repair_visible.is_empty(),
-        }
-    }
-
-    fn should_show_hero_cta(&self) -> bool {
-        if self.pending.is_some()
-            || self.review.is_some()
-            || self.is_active_mode_scanning()
-            || self.active_has_rows()
+    fn is_hero_visible(&self) -> bool {
+        if self.pending.is_some() || self.action_worker.is_some() || self.is_active_mode_scanning()
         {
             return false;
         }
         match self.mode {
-            Mode::Apps => false,
             Mode::SmartClean => !self.clean_scanned,
             Mode::DiskAnalyzer => self.snapshot.is_none(),
             Mode::SystemRepair => !self.repair_scanned,
-        }
-    }
-
-    fn is_idle_orb_visible(&self) -> bool {
-        !self.is_active_mode_scanning() && !self.active_has_rows()
-    }
-
-    fn sync_hero_cta(&self) {
-        let show = self.should_show_hero_cta();
-        if show {
-            self.controls.hero_scan.text(match self.mode {
-                Mode::DiskAnalyzer => copy::HERO_BTN_MAP,
-                _ => copy::HERO_BTN_SCAN,
-            });
-        }
-        self.controls.hero_scan.show(show);
-        self.controls
-            .hero_scan
-            .enable(show && self.action_worker.is_none() && self.pending.is_none());
-    }
-
-    fn apply_scan_stage_visibility(&self, scanning: bool) {
-        if scanning {
-            self.controls.review_label.show(false);
-            self.controls.review_help.show(false);
-            self.controls.empty_title.show(false);
-            self.controls.empty_help.show(false);
-            self.controls.hero_scan.show(false);
-            self.controls.leftovers.show(false);
-            self.controls.clean_list.show(false);
-            self.controls.disk_list.show(false);
-            self.controls.repair_list.show(false);
-        } else {
-            self.controls.review_label.show(true);
+            Mode::Apps => false,
         }
     }
 
@@ -355,8 +268,7 @@ impl State {
             Mode::SystemRepair => self.repair_status = text.to_owned(),
         }
         if self.mode == mode {
-            let footer = self.appearance().layout.footer;
-            unsafe { InvalidateRect(self.window, &footer, 0) };
+            self.invalidate();
         }
     }
 
@@ -364,241 +276,251 @@ impl State {
         self.set_mode_status(self.mode, text);
     }
 
-    fn appearance(&self) -> Appearance<'_> {
-        let (width, height) = client_size(self.window);
-        Appearance {
-            theme: &self.theme,
-            fonts: &self.fonts,
-            layout: Layout::new(width, height, self.dpi),
-            mode: self.mode,
-            filter: self.filter,
-            showing_files: self.showing_files,
-            delete_mode: self.clean_mode,
-            elevated: self.elevated,
-            hovered: self.hovered,
-            previous_hovered: self.previous_hovered,
-            telemetry: self.telemetry,
-            scanning_active_mode: self.is_active_mode_scanning(),
-            show_hero_cta: self.should_show_hero_cta(),
-            sfc_running: self.mode == Mode::SystemRepair && self.sfc_verify_worker.is_some(),
-        }
-    }
-
-    fn layout(&self) {
-        self.controls.layout(
-            self.appearance().layout,
-            self.mode,
-            self.review.is_some(),
-            self.should_show_hero_cta(),
-        );
-        redraw_all(self.window);
-    }
-
-    fn redraw(&self) {
+    fn invalidate(&self) {
         unsafe { InvalidateRect(self.window, std::ptr::null(), 0) };
     }
 
-    fn set_motion(&mut self) {
-        self.motion.work(self.has_any_background_work());
-        self.motion.set_scan(self.is_active_mode_scanning());
-        let needs_frames = self.theme.motion_enabled
-            && !is_minimized(self.window)
-            && (self.motion.active()
-                || self.is_active_mode_scanning()
-                || self.is_idle_orb_visible());
-        if needs_frames {
-            unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
-        } else {
+    fn ensure_frame_timer(&mut self) {
+        self.anim.set_scan(self.is_active_mode_scanning());
+        let continuous = self.is_active_mode_scanning()
+            || self.is_hero_visible()
+            || self.action_worker.is_some();
+        let active = self.theme.motion_enabled && !is_minimized(self.window);
+        if active && (continuous || !self.frame_timer_on) {
+            if !self.frame_timer_on {
+                self.anim.reset_clock();
+                unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
+                self.frame_timer_on = true;
+            }
+        } else if !active && self.frame_timer_on {
             unsafe { KillTimer(self.window, FRAME_TIMER) };
+            self.frame_timer_on = false;
         }
-        self.redraw();
     }
 
-    fn frame(&self) {
+    fn wake_animation(&mut self) {
+        if self.theme.motion_enabled && !is_minimized(self.window) && !self.frame_timer_on {
+            self.anim.reset_clock();
+            unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
+            self.frame_timer_on = true;
+        }
+        self.invalidate();
+    }
+
+    fn on_frame_timer(&mut self) {
         if !self.theme.motion_enabled || is_minimized(self.window) {
-            unsafe { KillTimer(self.window, FRAME_TIMER) };
+            if self.frame_timer_on {
+                unsafe { KillTimer(self.window, FRAME_TIMER) };
+                self.frame_timer_on = false;
+            }
             return;
         }
-        let layout = self.appearance().layout;
-        let scanning = self.is_active_mode_scanning();
-        let idle_orb = self.is_idle_orb_visible();
-        let show_cta = self.should_show_hero_cta();
-        let mode_switching = self.motion.recent_mode_switch();
-        unsafe {
-            if mode_switching {
-                InvalidateRect(self.window, &layout.header, 0);
-                for ctrl in self.controls.mode_tabs {
-                    InvalidateRect(ctrl.0, std::ptr::null(), 0);
-                }
-                InvalidateRect(self.controls.admin.0, std::ptr::null(), 0);
-                InvalidateRect(self.controls.settings.0, std::ptr::null(), 0);
-                InvalidateRect(self.window, &layout.hero, 0);
-                InvalidateRect(self.window, &layout.review, 0);
+        let target_y = view::nav_item_rect(self.dpi, self.mode).top as f32;
+        let moving = self.anim.tick(
+            self.theme.motion_enabled,
+            self.hovered.map(HitId::key),
+            self.pressed.map(HitId::key),
+            target_y,
+        );
+        let continuous = self.is_active_mode_scanning()
+            || self.is_hero_visible()
+            || self.action_worker.is_some();
+        if moving || continuous {
+            self.invalidate();
+        } else if self.frame_timer_on {
+            unsafe { KillTimer(self.window, FRAME_TIMER) };
+            self.frame_timer_on = false;
+        }
+    }
+
+    fn sync_edits(&mut self) {
+        let want_search = self.frame.search_rect;
+        if want_search != self.search_placement {
+            self.search_placement = want_search;
+            if let Some(r) = want_search {
+                self.search_edit.place(r.left, r.top, r.width(), r.height());
+                self.search_edit.show(true);
+            } else {
+                self.search_edit.show(false);
             }
-            if self.motion.recent_reveal() || mode_switching {
-                InvalidateRect(self.window, &layout.hero, 0);
-                for control in [
-                    self.controls.app_name,
-                    self.controls.details,
-                    self.controls.uninstall,
-                    self.controls.confirm,
-                    self.controls.cancel,
-                    self.controls.clean_run,
-                    self.controls.clean_mode,
-                    self.controls.clean_safe,
-                    self.controls.clean_tool,
-                    self.controls.disk_up,
-                    self.controls.disk_open,
-                    self.controls.disk_folders,
-                    self.controls.disk_files,
-                    self.controls.disk_explore,
-                    self.controls.disk_recycle,
-                    self.controls.repair_run,
-                    self.controls.repair_missing,
-                    self.controls.repair_exe,
-                    self.controls.repair_folder,
-                ] {
-                    InvalidateRect(control.0, std::ptr::null(), 0);
-                }
-            }
-            if scanning || idle_orb {
-                let hero_orb = glass::Rect::new(
-                    layout.hero.left + layout.s(12),
-                    layout.hero.top + layout.s(12),
-                    layout.s(68),
-                    layout.s(68),
-                );
-                InvalidateRect(self.window, &hero_orb, 0);
-                InvalidateRect(self.window, &layout.review, 0);
-                if show_cta {
-                    InvalidateRect(self.controls.hero_scan.0, std::ptr::null(), 0);
-                }
-            }
-            if self.has_any_background_work() {
-                InvalidateRect(self.window, &layout.footer, 0);
-            }
-            if self.motion.recent_hover() {
-                self.controls
-                    .invalidate_buttons(self.previous_hovered, self.hovered);
-            }
-            if !self.motion.active() && !scanning && !idle_orb {
-                KillTimer(self.window, FRAME_TIMER);
+        }
+        let want_dll = self.frame.dll_rect;
+        if want_dll != self.dll_placement {
+            self.dll_placement = want_dll;
+            if let Some(r) = want_dll {
+                self.dll_edit.place(r.left, r.top, r.width(), r.height());
+                self.dll_edit.show(true);
+            } else {
+                self.dll_edit.show(false);
             }
         }
     }
 
-    fn hover(&mut self) {
-        let hovered = self.controls.known_button(hovered_window());
-        if hovered != self.hovered {
-            self.controls
-                .invalidate_buttons(self.previous_hovered, self.hovered);
-            self.previous_hovered = self.hovered;
-            self.hovered = hovered;
-            self.controls
-                .invalidate_buttons(self.previous_hovered, self.hovered);
-            self.motion.hover();
-            if self.theme.motion_enabled {
-                unsafe { SetTimer(self.window, FRAME_TIMER, 16, null_mut()) };
+    fn confirm_text(&self) -> Option<(String, String)> {
+        let pending = self.pending.as_ref()?;
+        Some(match pending {
+            Pending::Uninstall(app) => (
+                copy::CONFIRM_UNINSTALL.to_owned(),
+                copy::uninstall_warning(app),
+            ),
+            Pending::Cleanup { choices, .. } => {
+                let android = choices.iter().any(|item| item.kind() == Kind::AndroidData);
+                let settings = choices
+                    .iter()
+                    .any(|item| item.kind() == Kind::RegistrySettings);
+                (
+                    copy::CONFIRM_CLEANUP.to_owned(),
+                    copy::removal_warning(choices.len(), android, settings),
+                )
             }
+            Pending::SmartClean { items, mode } => {
+                let total_bytes: u64 = items.iter().map(|i| i.bytes).sum();
+                let has_tool = items
+                    .iter()
+                    .any(|i| matches!(i.action, CleanAction::WindowsDiskCleanup(_)));
+                (
+                    copy::CONFIRM_SMART_CLEAN.to_owned(),
+                    copy::smart_clean_warning(items.len(), total_bytes, *mode, has_tool),
+                )
+            }
+            Pending::RecyclePath { path, bytes } => (
+                copy::CONFIRM_RECYCLE_PATH.to_owned(),
+                copy::recycle_path_warning(&path.to_string_lossy(), *bytes),
+            ),
+            Pending::SystemRepair(items) => {
+                let needs_admin = items.iter().any(|i| i.requires_admin);
+                (
+                    copy::CONFIRM_REPAIR.to_owned(),
+                    copy::repair_warning(items.len(), needs_admin),
+                )
+            }
+        })
+    }
+
+    fn paint(&mut self) {
+        let (width, height) = client_size(self.window);
+        if width <= 0 || height <= 0 {
+            return;
         }
+        let target_y = view::nav_item_rect(self.dpi, self.mode).top as f32;
+        if !self.theme.motion_enabled {
+            self.anim.tick(
+                false,
+                self.hovered.map(HitId::key),
+                self.pressed.map(HitId::key),
+                target_y,
+            );
+        }
+        let confirm_owned = self.confirm_text();
+        let confirm_ref = confirm_owned.as_ref().map(|(title, detail)| ConfirmView {
+            title: title.as_str(),
+            detail: detail.as_str(),
+        });
+        let can_cancel_scan = matches!(
+            (self.mode, self.smart_scan_worker.is_some(), self.disk_scan_worker.is_some()),
+            (Mode::SmartClean, true, _) | (Mode::DiskAnalyzer, _, true)
+        );
+        let review_items = self
+            .review
+            .as_ref()
+            .map_or(&[][..], |r| r.candidates.as_slice());
+        let empty_set = HashSet::new();
+        let review_checked = self.review.as_ref().map_or(&empty_set, |r| &r.checked);
+        let data = ViewData {
+            width,
+            height,
+            dpi: self.dpi,
+            mode: self.mode,
+            elevated: self.elevated,
+            telemetry: self.telemetry,
+            status: self.active_status(),
+            action_busy: self.action_worker.is_some(),
+            scanning: self.is_active_mode_scanning(),
+            can_cancel_scan,
+            sfc_running: self.mode == Mode::SystemRepair && self.sfc_verify_worker.is_some(),
+            hovered: self.hovered,
+            focused: self.focused,
+            confirm: confirm_ref,
+            search_query: &self.search_query,
+            apps: &self.apps,
+            apps_filtered: &self.filtered,
+            app_icons: &self.icons,
+            app_sizes: &self.app_sizes,
+            fallback_app: self.fallback_icons.application.as_ref(),
+            fallback_msi: self.fallback_icons.installer.as_ref(),
+            app_filter: self.app_filter,
+            app_sort_size: self.sort_by_size,
+            app_selected: self.app_selected,
+            app_preview_mode: self.app_preview_mode,
+            app_preview_items: &self.preview_items,
+            app_preview_loading: self.preview_loading,
+            app_reviewing: self.review.is_some(),
+            app_review_items: review_items,
+            app_review_checked: review_checked,
+            apps_scanning_sizes: self.size_worker.is_some(),
+            clean_scanned: self.clean_scanned,
+            clean_items: &self.clean_items,
+            clean_visible: &self.clean_visible,
+            clean_checked: &self.clean_checked,
+            clean_category: self.clean_selected_category,
+            clean_selected_row: self.clean_selected_row,
+            clean_mode: self.clean_mode,
+            drives: &self.drives,
+            selected_drive: self.selected_drive,
+            snapshot: self.snapshot.as_ref(),
+            showing_files: self.showing_files,
+            disk_selected_row: self.disk_selected_row,
+            repair_scanned: self.repair_scanned,
+            repair_scanned_count: self.repair_scanned_count,
+            repair_items: &self.repair_items,
+            repair_visible: &self.repair_visible,
+            repair_checked: &self.repair_checked,
+            repair_category: self.repair_selected_category,
+            repair_selected_row: self.repair_selected_row,
+        };
+
+        let mut new_frame = SceneFrame::default();
+        Canvas::begin_paint(self.window, |target_dc, dirty| {
+            if self.surfaces.backbuffer.ensure(target_dc, width, height) {
+                new_frame = view::render_scene(
+                    self.surfaces.backbuffer.dc(),
+                    &self.theme,
+                    &self.fonts,
+                    &mut self.surfaces,
+                    &self.anim,
+                    &data,
+                );
+                self.surfaces.backbuffer.present(target_dc, dirty);
+            } else {
+                new_frame = view::render_scene(
+                    target_dc,
+                    &self.theme,
+                    &self.fonts,
+                    &mut self.surfaces,
+                    &self.anim,
+                    &data,
+                );
+            }
+        });
+        self.frame = new_frame;
+        self.sync_edits();
     }
 
     fn theme_changed(&mut self) {
         let new_theme = Theme::system();
-        // Update COLORS before dropping the previous Theme so brushes remain valid throughout.
         COLORS.with(|slot| {
-            *slot.borrow_mut() = Some(ControlColors::from_state(&self.controls, &new_theme));
+            *slot.borrow_mut() = Some(EditColors {
+                search: self.search_edit.0,
+                dll: self.dll_edit.0,
+                text: new_theme.text,
+                field: new_theme.field,
+                field_brush: new_theme.field_brush,
+            });
         });
         self.theme = new_theme;
         self.theme.apply_caption(self.window);
-        self.controls.apply_theme(&self.theme);
-        self.set_motion();
-        self.layout();
-    }
-
-    fn draw_item(&self, item: &DrawItem) {
-        let style = self.appearance();
-        let id = item.id as u16;
-        match id {
-            APPS_ID => {
-                let app = self
-                    .filtered
-                    .get(item.index as usize)
-                    .and_then(|row| self.apps.get(*row));
-                let icon = app.and_then(|app| {
-                    self.icons
-                        .get(&app.id)
-                        .or_else(|| self.fallback_icons.for_app(app))
-                });
-                let size = app
-                    .and_then(|app| self.app_sizes.get(&app.id))
-                    .map(|report| (report.total_bytes, report.is_estimate));
-                style.draw_app(item, app, icon, size, self.size_worker.is_some());
-            }
-            LEFTOVERS_ID => {
-                let idx = item.index as usize;
-                if let Some(review) = &self.review {
-                    if let Some(candidate) = review.candidates.get(idx) {
-                        let bytes =
-                            (candidate.kind() != Kind::RegistrySettings).then(|| candidate.bytes());
-                        style.draw_leftover_item(
-                            item,
-                            candidate.kind(),
-                            &candidate.location(),
-                            bytes,
-                            true,
-                            review.checked.contains(&idx),
-                        );
-                    }
-                } else if let Some(preview) = self.preview_items.get(idx) {
-                    let bytes = (preview.kind != Kind::RegistrySettings).then_some(preview.bytes);
-                    style.draw_leftover_item(
-                        item,
-                        preview.kind,
-                        &preview.location,
-                        bytes,
-                        false,
-                        false,
-                    );
-                }
-            }
-            CLEAN_CATS_ID => {
-                let row = self.clean_category_rows.get(item.index as usize);
-                style.draw_category(item, row);
-            }
-            CLEAN_LIST_ID => {
-                let entry = self
-                    .clean_visible
-                    .get(item.index as usize)
-                    .and_then(|idx| self.clean_items.get(*idx));
-                let checked = entry.is_some_and(|e| self.clean_checked.contains(&e.id));
-                style.draw_clean_item(item, entry, checked);
-            }
-            DISK_DRIVES_ID => {
-                let drive = self.drives.get(item.index as usize);
-                style.draw_drive(item, drive);
-            }
-            DISK_LIST_ID => {
-                let entry = self.analyzer_rows().get(item.index as usize);
-                style.draw_disk_entry(item, entry);
-            }
-            REPAIR_CATS_ID => {
-                let row = self.repair_category_rows.get(item.index as usize);
-                style.draw_repair_category(item, row);
-            }
-            REPAIR_LIST_ID => {
-                let entry = self
-                    .repair_visible
-                    .get(item.index as usize)
-                    .and_then(|idx| self.repair_items.get(*idx));
-                let checked = entry.is_some_and(|e| self.repair_checked.contains(&e.id));
-                style.draw_repair_item(item, entry, checked);
-            }
-            _ if Controls::is_owner_drawn_button(id) => {
-                style.draw_button(item, &self.motion);
-            }
-            _ => style.draw_label(item, &self.motion),
-        }
+        self.ensure_frame_timer();
+        self.invalidate();
     }
 
     fn switch_mode(&mut self, new_mode: Mode) {
@@ -609,46 +531,354 @@ impl State {
         {
             return;
         }
-        let old_index = self.mode.index();
         self.mode = new_mode;
-        self.motion.switch_mode(old_index, new_mode.index());
-        self.motion.reveal();
-        self.controls.show_mode(new_mode);
-        for ctrl in self.controls.mode_tabs {
-            unsafe { InvalidateRect(ctrl.0, std::ptr::null(), 0) };
-        }
+        self.app_preview_mode = false;
+        self.anim.trigger_mode_switch();
+        self.search_placement = None;
+        self.dll_placement = None;
         match new_mode {
             Mode::Apps => {
-                self.controls.rail_label.text(copy::INSTALLED);
                 self.populate_apps();
-                self.render_panel();
-            }
-            Mode::SmartClean => {
-                self.controls.rail_label.text(copy::CLEAN_CATEGORIES);
-                self.populate_clean_categories();
-                self.render_clean_panel();
-                if !self.clean_scanned && self.smart_scan_worker.is_none() {
-                    self.start_smart_scan();
+                if self.apps.is_empty() && self.catalog_worker.is_none() {
+                    self.start_catalog_scan();
                 }
             }
+            Mode::SmartClean => {
+                self.rebuild_clean_visible();
+            }
             Mode::DiskAnalyzer => {
-                self.controls.rail_label.text(copy::DRIVES_LABEL);
                 self.refresh_drives();
-                self.render_analyzer_panel();
             }
             Mode::SystemRepair => {
-                self.controls.rail_label.text(copy::REPAIR_CATEGORIES);
-                self.populate_repair_categories();
-                self.render_repair_panel();
-                if !self.repair_scanned && self.repair_scan_worker.is_none() {
-                    self.start_repair_scan();
+                self.rebuild_repair_visible();
+            }
+        }
+        self.ensure_frame_timer();
+        self.wake_animation();
+    }
+
+    fn handle_mouse_move(&mut self, x: i32, y: i32) {
+        track_mouse_leave(self.window);
+        if let Some((start_y, start_scroll)) = self.dragging_scroll {
+            let track = self.frame.scrollbar_track;
+            let thumb = self.frame.scrollbar_thumb;
+            let travel = (track.height() - thumb.height()).max(1) as f32;
+            let max_s = self.frame.max_scroll();
+            let next = start_scroll + ((y - start_y) as f32 / travel) * max_s;
+            self.anim.snap_scroll(next.clamp(0.0, max_s));
+            self.invalidate();
+            return;
+        }
+        let next = self
+            .frame
+            .hit_test(x, y)
+            .filter(|h| h.enabled && h.id.is_interactive())
+            .map(|h| h.id);
+        if next != self.hovered {
+            self.hovered = next;
+            self.wake_animation();
+        }
+    }
+
+    fn handle_mouse_leave(&mut self) {
+        if self.hovered.take().is_some() {
+            self.wake_animation();
+        }
+    }
+
+    fn handle_lbutton_down(&mut self, x: i32, y: i32) {
+        set_window_focus(self.window);
+        let Some(hit) = self.frame.hit_test(x, y).filter(|h| h.enabled) else {
+            return;
+        };
+        if hit.id == HitId::ScrollbarThumb {
+            self.dragging_scroll = Some((y, self.anim.scroll_y));
+            set_capture(self.window);
+            return;
+        }
+        if hit.id == HitId::ScrollbarTrack {
+            let track = self.frame.scrollbar_track;
+            let ratio = ((y - track.top) as f32 / track.height().max(1) as f32).clamp(0.0, 1.0);
+            self.anim.add_scroll(
+                ratio * self.frame.max_scroll() - self.anim.scroll_y,
+                self.frame.max_scroll(),
+            );
+            self.wake_animation();
+            return;
+        }
+        self.pressed = Some(hit.id);
+        self.focused = Some(hit.id);
+        set_capture(self.window);
+        self.wake_animation();
+    }
+
+    fn handle_lbutton_up(&mut self, x: i32, y: i32) {
+        if self.dragging_scroll.take().is_some() {
+            release_capture();
+            return;
+        }
+        let was_pressed = self.pressed.take();
+        release_capture();
+        if let Some(id) = was_pressed {
+            let still_over = self
+                .frame
+                .hit_test(x, y)
+                .is_some_and(|h| h.enabled && h.id == id);
+            if still_over {
+                self.activate(id);
+            }
+            self.wake_animation();
+        }
+    }
+
+    fn handle_double_click(&mut self, x: i32, y: i32) {
+        let Some(hit) = self.frame.hit_test(x, y).filter(|h| h.enabled) else {
+            return;
+        };
+        if let HitId::Row(idx) = hit.id {
+            match self.mode {
+                Mode::SmartClean => self.toggle_clean_item(Some(idx)),
+                Mode::DiskAnalyzer => {
+                    self.disk_selected_row = Some(idx);
+                    self.analyzer_open_selected();
+                }
+                Mode::SystemRepair => self.toggle_repair_item(Some(idx)),
+                Mode::Apps => {
+                    if self.review.is_some() {
+                        self.toggle_leftover(Some(idx));
+                    } else if !self.app_preview_mode {
+                        self.app_selected = Some(idx);
+                        self.request_preview();
+                        self.app_preview_mode = true;
+                        self.anim.snap_scroll(0.0);
+                        self.invalidate();
+                    }
                 }
             }
         }
-        self.details();
-        self.actions();
-        self.set_motion();
-        self.layout();
+    }
+
+    fn handle_wheel(&mut self, delta: i16) {
+        let max_s = self.frame.max_scroll();
+        if max_s <= 0.0 || self.frame.row_height <= 0 {
+            return;
+        }
+        let steps = -(delta as f32) / 120.0;
+        let px = steps * self.frame.row_height as f32 * 2.2;
+        self.anim.add_scroll(px, max_s);
+        self.wake_animation();
+    }
+
+    fn handle_keydown(&mut self, vk: usize) {
+        let max_s = self.frame.max_scroll();
+        let row_h = self.frame.row_height.max(1) as f32;
+        match vk {
+            0x26 => self.move_selection(-1),
+            0x28 => self.move_selection(1),
+            0x21 => {
+                self.anim
+                    .add_scroll(-(self.frame.list_viewport.height() as f32 * 0.85), max_s);
+                self.wake_animation();
+            }
+            0x22 => {
+                self.anim
+                    .add_scroll(self.frame.list_viewport.height() as f32 * 0.85, max_s);
+                self.wake_animation();
+            }
+            0x24 => {
+                self.anim.snap_scroll(0.0);
+                self.invalidate();
+            }
+            0x23 => {
+                self.anim.snap_scroll(max_s);
+                self.invalidate();
+            }
+            0x20 => match self.mode {
+                Mode::SmartClean => self.toggle_clean_item(self.clean_selected_row),
+                Mode::SystemRepair => self.toggle_repair_item(self.repair_selected_row),
+                Mode::Apps if self.review.is_some() => self.toggle_leftover(None),
+                _ => {}
+            },
+            0x0d => {
+                if self.pending.is_some() {
+                    self.answer(true);
+                } else if self.is_hero_visible() {
+                    self.activate(HitId::HeroScan);
+                } else if self.mode == Mode::DiskAnalyzer {
+                    self.analyzer_open_selected();
+                } else if row_h > 0.0
+                    && let Some(id) = self.focused
+                {
+                    self.activate(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = match self.mode {
+            Mode::SmartClean => self.clean_visible.len(),
+            Mode::Apps if !self.app_preview_mode && self.review.is_none() => self.filtered.len(),
+            Mode::DiskAnalyzer => self.analyzer_rows().len(),
+            Mode::SystemRepair => self.repair_visible.len(),
+            _ => 0,
+        };
+        if count == 0 {
+            return;
+        }
+        let current = match self.mode {
+            Mode::SmartClean => self.clean_selected_row,
+            Mode::Apps => self.app_selected,
+            Mode::DiskAnalyzer => self.disk_selected_row,
+            Mode::SystemRepair => self.repair_selected_row,
+        };
+        let next = match current {
+            Some(c) => (c as isize + delta).clamp(0, count as isize - 1) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    count - 1
+                }
+            }
+        };
+        match self.mode {
+            Mode::SmartClean => self.clean_selected_row = Some(next),
+            Mode::Apps => {
+                self.app_selected = Some(next);
+                self.request_preview();
+            }
+            Mode::DiskAnalyzer => {
+                self.disk_selected_row = Some(next);
+                self.disk_selection_changed();
+            }
+            Mode::SystemRepair => self.repair_selected_row = Some(next),
+        }
+        let row_h = self.frame.row_height.max(1) as f32;
+        let top = next as f32 * row_h;
+        let bot = top + row_h;
+        let vh = self.frame.list_viewport.height() as f32;
+        if top < self.anim.scroll_target {
+            self.anim.snap_scroll(top);
+        } else if bot > self.anim.scroll_target + vh {
+            self.anim.snap_scroll((bot - vh).max(0.0));
+        }
+        self.invalidate();
+    }
+
+    fn activate(&mut self, id: HitId) {
+        match id {
+            HitId::Nav(mode) => self.switch_mode(mode),
+            HitId::Admin => self.restart_as_admin(),
+            HitId::Settings => self.settings(),
+            HitId::HeroScan => match self.mode {
+                Mode::SmartClean => self.start_smart_scan(),
+                Mode::DiskAnalyzer => self.start_disk_scan_selected(),
+                Mode::SystemRepair => self.start_repair_scan(),
+                Mode::Apps => self.start_catalog_scan(),
+            },
+            HitId::CancelScan => match self.mode {
+                Mode::SmartClean => self.cancel_smart_scan(),
+                Mode::DiskAnalyzer => self.cancel_disk_scan(),
+                _ => {}
+            },
+            HitId::Rescan => self.refresh(),
+            HitId::PrimaryAction => match self.mode {
+                Mode::SmartClean => self.request_smart_clean(),
+                Mode::Apps if self.review.is_some() => self.cleanup(),
+                Mode::Apps => self.uninstall(),
+                Mode::DiskAnalyzer => self.analyzer_recycle_selected(),
+                Mode::SystemRepair => self.request_system_repair(),
+            },
+            HitId::ConfirmYes => self.answer(true),
+            HitId::ConfirmNo => self.answer(false),
+            HitId::AppFilter(f) => self.filter(f),
+            HitId::AppSort => self.toggle_sort(),
+            HitId::AppClearSearch => {
+                self.search_edit.text("");
+                self.search_query.clear();
+                self.populate_apps();
+                self.search_edit.focus();
+            }
+            HitId::AppTogglePreview => {
+                self.app_preview_mode = !self.app_preview_mode;
+                self.anim.snap_scroll(0.0);
+                self.request_preview();
+                self.invalidate();
+            }
+            HitId::AppFinishReview => self.finish_review(),
+            HitId::CleanCat(cat) => {
+                self.clean_selected_category = cat;
+                self.clean_selected_row = None;
+                self.anim.snap_scroll(0.0);
+                self.rebuild_clean_visible();
+                self.invalidate();
+            }
+            HitId::CleanModeToggle => self.toggle_clean_mode(),
+            HitId::CleanSelectSafe => self.select_safe_clean_items(),
+            HitId::CleanClearSel => self.clear_clean_selection(),
+            HitId::CleanExplore => self.explore_selected_clean_item(),
+            HitId::CleanDiskTool => self.open_disk_cleanup_tool(),
+            HitId::DiskDrive(idx) => {
+                if idx < self.drives.len() {
+                    self.selected_drive = idx;
+                    if self.snapshot.is_some() {
+                        self.start_disk_scan_selected();
+                    } else {
+                        self.invalidate();
+                    }
+                }
+            }
+            HitId::DiskViewFolders => self.set_analyzer_view(false),
+            HitId::DiskViewFiles => self.set_analyzer_view(true),
+            HitId::DiskUp => self.analyzer_up(),
+            HitId::DiskOpen => self.analyzer_open_selected(),
+            HitId::DiskExplore => self.analyzer_explore_selected(),
+            HitId::RepairCat(cat) => {
+                self.repair_selected_category = cat;
+                self.repair_selected_row = None;
+                self.anim.snap_scroll(0.0);
+                self.rebuild_repair_visible();
+                self.invalidate();
+            }
+            HitId::RepairFindDll => self.lookup_dll_from_input(),
+            HitId::RepairSelectAll => self.select_missing_repairs(),
+            HitId::RepairClearSel => self.clear_repair_selection(),
+            HitId::RepairCheckExe => self.check_exe_dlls(),
+            HitId::RepairScanFolder => self.start_folder_dll_scan(),
+            HitId::RepairSfc => self.start_sfc_verify(),
+            HitId::RowCheck(idx) => match self.mode {
+                Mode::SmartClean => self.toggle_clean_item(Some(idx)),
+                Mode::SystemRepair => self.toggle_repair_item(Some(idx)),
+                Mode::Apps if self.review.is_some() => self.toggle_leftover(Some(idx)),
+                _ => {}
+            },
+            HitId::Row(idx) => match self.mode {
+                Mode::SmartClean => {
+                    self.clean_selected_row = Some(idx);
+                    self.toggle_clean_item(Some(idx));
+                }
+                Mode::Apps => {
+                    if self.review.is_some() {
+                        self.toggle_leftover(Some(idx));
+                    } else if !self.app_preview_mode {
+                        self.app_selected = Some(idx);
+                        self.request_preview();
+                        self.invalidate();
+                    }
+                }
+                Mode::DiskAnalyzer => {
+                    self.disk_selected_row = Some(idx);
+                    self.disk_selection_changed();
+                }
+                Mode::SystemRepair => {
+                    self.repair_selected_row = Some(idx);
+                    self.toggle_repair_item(Some(idx));
+                }
+            },
+            HitId::ScrollbarThumb | HitId::ScrollbarTrack => {}
+        }
     }
 
     fn start_action(&mut self, status: &str, task: impl FnOnce() -> ActionWork + Send + 'static) {
@@ -662,8 +892,8 @@ impl State {
             Ok(_) => {
                 self.action_worker = Some(receiver);
                 self.set_status(status);
-                self.actions();
-                self.set_motion();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
@@ -716,145 +946,120 @@ impl State {
             Ok(_) => {
                 self.catalog_worker = Some(receiver);
                 self.set_mode_status(Mode::Apps, copy::LOADING);
-                if self.mode == Mode::Apps {
-                    self.render_panel();
-                }
-                self.actions();
-                self.set_motion();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
     }
 
     fn poll_all(&mut self) {
-        // 1. Catalog worker
         if let Some(rx) = &self.catalog_worker {
             match rx.try_recv() {
                 Ok(catalog) => {
                     self.catalog_worker = None;
                     self.show_catalog(catalog);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.catalog_worker = None;
                     self.set_mode_status(Mode::Apps, copy::WORKER_STOPPED);
-                    if self.mode == Mode::Apps {
-                        self.render_panel();
-                    }
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 2. Smart Clean scan worker
         if let Some((_, rx)) = &self.smart_scan_worker {
             match rx.try_recv() {
                 Ok(items) => {
                     self.smart_scan_worker = None;
                     self.smart_scanned(items);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.smart_scan_worker = None;
                     self.set_mode_status(Mode::SmartClean, copy::WORKER_STOPPED);
-                    self.render_clean_panel();
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 3. Disk Analyzer scan worker
         if let Some((_, rx)) = &self.disk_scan_worker {
             match rx.try_recv() {
                 Ok(result) => {
                     self.disk_scan_worker = None;
                     self.disk_scanned(result);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.disk_scan_worker = None;
                     self.set_mode_status(Mode::DiskAnalyzer, copy::WORKER_STOPPED);
-                    self.render_analyzer_panel();
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 3b. System Repair scan worker
         if let Some(rx) = &self.repair_scan_worker {
             match rx.try_recv() {
                 Ok(report) => {
                     self.repair_scan_worker = None;
                     self.repair_scanned(report);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.repair_scan_worker = None;
                     self.set_mode_status(Mode::SystemRepair, copy::WORKER_STOPPED);
-                    self.render_repair_panel();
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 3c. Folder DLL scan worker
         if let Some((_, rx)) = &self.folder_scan_worker {
             match rx.try_recv() {
                 Ok(result) => {
                     self.folder_scan_worker = None;
                     self.folder_dll_scanned(result);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.folder_scan_worker = None;
                     self.set_mode_status(Mode::SystemRepair, copy::WORKER_STOPPED);
-                    self.render_repair_panel();
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 3d. Official Windows SFC integrity check worker
         if let Some(rx) = &self.sfc_verify_worker {
             match rx.try_recv() {
                 Ok(result) => {
                     self.sfc_verify_worker = None;
                     self.sfc_verified(result);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.sfc_verify_worker = None;
                     self.set_mode_status(Mode::SystemRepair, copy::WORKER_STOPPED);
-                    self.render_repair_panel();
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 4. Blocking action worker (uninstall / cleanup / recycle / repair)
         if let Some(rx) = &self.action_worker {
             match rx.try_recv() {
                 Ok(msg) => {
                     self.action_worker = None;
-                    self.set_motion();
                     match msg {
                         ActionWork::Uninstalled {
                             app,
@@ -870,19 +1075,19 @@ impl State {
                         }
                         ActionWork::SystemRepaired(outcome) => self.system_repaired(outcome),
                     }
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.action_worker = None;
                     self.set_status(copy::WORKER_STOPPED);
-                    self.set_motion();
-                    self.actions();
+                    self.ensure_frame_timer();
+                    self.invalidate();
                 }
             }
         }
 
-        // 5. Non-blocking shell tool errors
         while let Ok(err) = self.tool_error_rx.try_recv() {
             self.show_error(&err);
         }
@@ -892,26 +1097,19 @@ impl State {
     // Apps mode
     // -------------------------------------------------------------------------
 
+    fn selected_app(&self) -> Option<&App> {
+        let row = self.app_selected?;
+        self.apps.get(*self.filtered.get(row)?)
+    }
+
     fn request_preview(&mut self) {
-        if self.mode != Mode::Apps || self.review.is_some() {
-            return;
-        }
-        let Some(app) = self.selected().cloned() else {
-            if self.preview_app.is_some()
-                || self.preview_report.is_some()
-                || !self.preview_items.is_empty()
-                || self.preview_loading
-            {
-                if let Some((_, flag, _)) = self.preview_worker.take() {
-                    flag.store(true, Ordering::Relaxed);
-                }
-                self.preview_app = None;
-                self.preview_report = None;
-                self.preview_items.clear();
-                self.preview_loading = false;
-                self.details();
-                self.render_panel();
+        let Some(app) = self.selected_app().cloned() else {
+            if let Some((_, flag, _)) = self.preview_worker.take() {
+                flag.store(true, Ordering::Relaxed);
             }
+            self.preview_app = None;
+            self.preview_items.clear();
+            self.preview_loading = false;
             return;
         };
         if self.preview_app.as_ref() == Some(&app.id) {
@@ -921,15 +1119,11 @@ impl State {
             flag.store(true, Ordering::Relaxed);
         }
         self.preview_app = Some(app.id.clone());
-        if let Some(report) = self.app_sizes.get(&app.id).cloned() {
+        if let Some(report) = self.app_sizes.get(&app.id) {
             self.preview_items = report.items.clone();
-            self.preview_report = Some(report);
             self.preview_loading = false;
-            self.details();
-            self.render_panel();
             return;
         }
-        self.preview_report = None;
         self.preview_items.clear();
         self.preview_loading = true;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -950,8 +1144,6 @@ impl State {
         } else {
             self.preview_loading = false;
         }
-        self.details();
-        self.render_panel();
     }
 
     fn poll_preview(&mut self) {
@@ -964,44 +1156,26 @@ impl State {
                 self.preview_worker = None;
                 self.preview_loading = false;
                 if let Ok(report) = result {
-                    let known = self.apps.iter().any(|app| app.id == id);
-                    if known {
+                    if self.apps.iter().any(|a| a.id == id) {
                         self.app_sizes.insert(id.clone(), report.clone());
                     }
-                    if self.mode == Mode::Apps
-                        && self.review.is_none()
-                        && self.preview_app.as_ref() == Some(&id)
-                    {
-                        self.preview_items = report.items.clone();
-                        self.preview_report = Some(report);
-                        self.details();
-                        self.render_panel();
-                        self.actions();
+                    if self.preview_app.as_ref() == Some(&id) {
+                        self.preview_items = report.items;
                     }
-                    if known && self.mode == Mode::Apps {
-                        if self.sort_by_size {
-                            self.resort_filtered_in_place();
-                        } else {
-                            unsafe { InvalidateRect(self.controls.apps.0, std::ptr::null(), 0) };
-                        }
+                    if self.sort_by_size {
+                        self.sort_filtered();
                     }
-                } else if self.mode == Mode::Apps
-                    && self.review.is_none()
-                    && self.preview_app.as_ref() == Some(&id)
-                {
-                    self.details();
-                    self.render_panel();
-                    self.actions();
+                }
+                if self.mode == Mode::Apps {
+                    self.invalidate();
                 }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.preview_worker = None;
                 self.preview_loading = false;
-                if self.mode == Mode::Apps && self.review.is_none() {
-                    self.details();
-                    self.render_panel();
-                    self.actions();
+                if self.mode == Mode::Apps {
+                    self.invalidate();
                 }
             }
         }
@@ -1012,23 +1186,21 @@ impl State {
             flag.store(true, Ordering::Relaxed);
         }
         if catalog.classic_error.is_none() {
-            self.apps.retain(|app| !app.classic());
+            self.apps.retain(|a| !a.classic());
         }
         if catalog.package_error.is_none() {
             self.apps.retain(App::classic);
         }
         self.apps
-            .extend(catalog.apps.into_iter().filter(|app| app.visible));
-        self.apps.sort_by_cached_key(|app| app.name.to_lowercase());
+            .extend(catalog.apps.into_iter().filter(|a| a.visible));
+        self.apps.sort_by_cached_key(|a| a.name.to_lowercase());
         self.icons
-            .retain(|id, _| self.apps.iter().any(|app| &app.id == id));
+            .retain(|id, _| self.apps.iter().any(|a| &a.id == id));
         self.app_sizes
-            .retain(|id, _| self.apps.iter().any(|app| &app.id == id));
+            .retain(|id, _| self.apps.iter().any(|a| &a.id == id));
         self.resolve_icons();
         self.resolve_sizes();
-        if self.mode == Mode::Apps {
-            self.populate_apps();
-        }
+        self.populate_apps();
         self.set_mode_status(
             Mode::Apps,
             if catalog.classic_error.is_none() && catalog.package_error.is_none() {
@@ -1037,9 +1209,8 @@ impl State {
                 copy::INVENTORY_PARTIAL
             },
         );
-        if self.mode == Mode::Apps {
-            self.render_panel();
-        }
+        self.anim.trigger_view_reveal();
+        self.invalidate();
     }
 
     fn resolve_sizes(&mut self) {
@@ -1049,7 +1220,7 @@ impl State {
         let pending: Vec<App> = self
             .apps
             .iter()
-            .filter(|app| !self.app_sizes.contains_key(&app.id))
+            .filter(|a| !self.app_sizes.contains_key(&a.id))
             .cloned()
             .collect();
         if pending.is_empty() {
@@ -1070,10 +1241,9 @@ impl State {
                         break;
                     }
                     let report = scanner.measure(&app, &worker_cancel);
-                    if worker_cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if sender.send((app.id, report)).is_err() {
+                    if worker_cancel.load(Ordering::Relaxed)
+                        || sender.send((app.id, report)).is_err()
+                    {
                         break;
                     }
                 }
@@ -1089,22 +1259,19 @@ impl State {
             return;
         };
         let mut changed = false;
-        let mut preview_changed = false;
         let mut disconnected = false;
         for _ in 0..24 {
             match receiver.try_recv() {
                 Ok((id, report)) => {
-                    if !self.apps.iter().any(|app| app.id == id) {
+                    if !self.apps.iter().any(|a| a.id == id) {
                         continue;
                     }
-                    if self.preview_app.as_ref() == Some(&id) && self.review.is_none() {
+                    if self.preview_app.as_ref() == Some(&id) {
                         if let Some((_, flag, _)) = self.preview_worker.take() {
                             flag.store(true, Ordering::Relaxed);
                         }
                         self.preview_loading = false;
                         self.preview_items = report.items.clone();
-                        self.preview_report = Some(report.clone());
-                        preview_changed = true;
                     }
                     self.app_sizes.insert(id, report);
                     changed = true;
@@ -1122,82 +1289,10 @@ impl State {
         }
         if changed && self.mode == Mode::Apps {
             if self.sort_by_size {
-                self.resort_filtered_in_place();
-            } else {
-                unsafe { InvalidateRect(self.controls.apps.0, std::ptr::null(), 0) };
+                self.sort_filtered();
             }
-            if preview_changed || disconnected {
-                self.details();
-            }
-            if preview_changed {
-                self.render_panel();
-                self.actions();
-            }
+            self.invalidate();
         }
-    }
-
-    fn resort_filtered_in_place(&mut self) {
-        let previous = self.filtered.clone();
-        let selected_id = self.selected().map(|app| app.id.clone());
-        let top_index = self.controls.apps.send(0x018e, 0, 0).max(0) as usize;
-        self.sort_filtered();
-        if self.filtered != previous {
-            let list = self.controls.apps;
-            list.send(0x000b, 0, 0);
-            list.send(0x0184, 0, 0);
-            let mut restored = None;
-            for (row, &index) in self.filtered.iter().enumerate() {
-                let app = &self.apps[index];
-                let name = wide(&app.name);
-                list.send(0x0180, 0, name.as_ptr() as isize);
-                if selected_id.as_ref() == Some(&app.id) {
-                    restored = Some(row);
-                }
-            }
-            if let Some(row) = restored {
-                list.send(0x0186, row, 0);
-            }
-            let max_top = self.filtered.len().saturating_sub(1);
-            list.send(0x0197, top_index.min(max_top), 0);
-            list.send(0x000b, 1, 0);
-        }
-        unsafe { InvalidateRect(self.controls.apps.0, std::ptr::null(), 0) };
-    }
-
-    fn sort_filtered(&mut self) {
-        if self.sort_by_size {
-            self.filtered.sort_by(|&a, &b| {
-                let app_a = &self.apps[a];
-                let app_b = &self.apps[b];
-                let size_a = self.app_sizes.get(&app_a.id).map_or(0, |r| r.total_bytes);
-                let size_b = self.app_sizes.get(&app_b.id).map_or(0, |r| r.total_bytes);
-                size_b
-                    .cmp(&size_a)
-                    .then_with(|| app_a.name.to_lowercase().cmp(&app_b.name.to_lowercase()))
-            });
-        } else {
-            self.filtered
-                .sort_by_cached_key(|&idx| self.apps[idx].name.to_lowercase());
-        }
-    }
-
-    fn toggle_sort(&mut self) {
-        if self.mode != Mode::Apps
-            || self.review.is_some()
-            || self.pending.is_some()
-            || self.action_worker.is_some()
-        {
-            return;
-        }
-        self.sort_by_size = !self.sort_by_size;
-        self.controls.sort_apps.text(if self.sort_by_size {
-            copy::SORT_SIZE
-        } else {
-            copy::SORT_NAME
-        });
-        unsafe { InvalidateRect(self.controls.sort_apps.0, std::ptr::null(), 0) };
-        self.populate_apps();
-        self.actions();
     }
 
     fn resolve_icons(&mut self) {
@@ -1220,8 +1315,7 @@ impl State {
                     }
                 }
                 for app in pending {
-                    let image = resolver.load_local_match(&app);
-                    if sender.send((app.id, image)).is_err() {
+                    if sender.send((app.id, resolver.load_local_match(&app))).is_err() {
                         break;
                     }
                 }
@@ -1240,9 +1334,8 @@ impl State {
         for _ in 0..64 {
             match receiver.try_recv() {
                 Ok((id, image)) => {
-                    if let Some(image) = image.filter(|_| self.apps.iter().any(|app| app.id == id))
-                    {
-                        self.icons.insert(id, image);
+                    if let Some(img) = image.filter(|_| self.apps.iter().any(|a| a.id == id)) {
+                        self.icons.insert(id, img);
                         redraw = true;
                     } else {
                         redraw |= self.icons.remove(&id).is_some();
@@ -1256,146 +1349,68 @@ impl State {
             }
         }
         if redraw && self.mode == Mode::Apps {
-            unsafe { InvalidateRect(self.controls.apps.0, std::ptr::null(), 0) };
+            self.invalidate();
         }
     }
 
-    fn selected(&self) -> Option<&App> {
-        let row = listbox_selected(self.controls.apps)?;
-        self.apps.get(*self.filtered.get(row)?)
+    fn sort_filtered(&mut self) {
+        if self.sort_by_size {
+            self.filtered.sort_by(|&a, &b| {
+                let aa = &self.apps[a];
+                let bb = &self.apps[b];
+                let sa = self.app_sizes.get(&aa.id).map_or(0, |r| r.total_bytes);
+                let sb = self.app_sizes.get(&bb.id).map_or(0, |r| r.total_bytes);
+                sb.cmp(&sa)
+                    .then_with(|| aa.name.to_lowercase().cmp(&bb.name.to_lowercase()))
+            });
+        } else {
+            self.filtered
+                .sort_by_cached_key(|&idx| self.apps[idx].name.to_lowercase());
+        }
     }
 
     fn populate_apps(&mut self) {
-        let query = self.controls.search.read_text().trim().to_lowercase();
-        let selected_id = self.selected().map(|app| app.id.clone());
-        let list = self.controls.apps;
+        let query = self.search_query.trim().to_lowercase();
+        let selected_id = self.selected_app().map(|a| a.id.clone());
         self.filtered.clear();
-        for (index, app) in self.apps.iter().enumerate() {
-            if self.filter.includes(app)
+        for (idx, app) in self.apps.iter().enumerate() {
+            if self.app_filter.includes(app)
                 && (app.name.to_lowercase().contains(&query)
                     || app.publisher.to_lowercase().contains(&query))
             {
-                self.filtered.push(index);
+                self.filtered.push(idx);
             }
         }
         self.sort_filtered();
-        list.send(0x000b, 0, 0);
-        list.send(0x0184, 0, 0);
-        let mut restored = None;
-        for (row, &index) in self.filtered.iter().enumerate() {
-            let app = &self.apps[index];
-            let name = wide(&app.name);
-            if list.send(0x0180, 0, name.as_ptr() as isize) >= 0
-                && selected_id.as_ref() == Some(&app.id)
-            {
-                restored = Some(row);
-            }
-        }
-        if let Some(row) = restored {
-            list.send(0x0186, row, 0);
-        }
-        list.send(0x000b, 1, 0);
-        if self.mode != Mode::Apps {
-            return;
-        }
-        let empty = self.filtered.is_empty();
-        list.show(!empty);
-        self.controls.search_empty.show(empty);
-        self.controls.clear.show(!query.is_empty());
-        unsafe { InvalidateRect(list.0, std::ptr::null(), 1) };
-        self.controls
-            .count
-            .text(&copy::apps_count(self.filtered.len(), self.apps.len()));
-        self.details();
-        self.request_preview();
-        self.redraw();
+        self.app_selected = selected_id
+            .and_then(|id| self.filtered.iter().position(|&i| self.apps[i].id == id));
+        self.anim.clamp_scroll(self.frame.max_scroll());
+        self.invalidate();
     }
 
     fn filter(&mut self, new_filter: Filter) {
-        if self.mode != Mode::Apps
-            || self.filter == new_filter
-            || self.catalog_worker.is_some()
-            || self.action_worker.is_some()
-            || self.review.is_some()
-            || self.pending.is_some()
-        {
+        if self.app_filter == new_filter || self.action_worker.is_some() || self.pending.is_some() {
             return;
         }
-        self.filter = new_filter;
+        self.app_filter = new_filter;
+        self.anim.snap_scroll(0.0);
         self.populate_apps();
-        for control in self.controls.filters {
-            unsafe { InvalidateRect(control.0, std::ptr::null(), 0) };
-        }
-        self.actions();
     }
 
-    fn render_panel(&mut self) {
-        if self.mode != Mode::Apps {
+    fn toggle_sort(&mut self) {
+        if self.action_worker.is_some() || self.pending.is_some() {
             return;
         }
-        if let Some(review) = &self.review {
-            let count = review.candidates.len();
-            self.apply_scan_stage_visibility(false);
-            self.controls.review_label.text(copy::REVIEW);
-            self.controls.clean.show(true);
-            self.controls.done.show(true);
-            populate_owner_listbox(self.controls.leftovers, count);
-            let has_rows = count > 0;
-            self.controls.leftovers.show(has_rows);
-            self.controls.review_help.show(has_rows);
-            self.controls.empty_title.show(!has_rows);
-            self.controls.empty_help.show(!has_rows);
-            self.controls.empty_title.text(copy::REVIEW_EMPTY_TITLE);
-            self.controls.empty_help.text(copy::NO_LEFTOVERS);
-            self.sync_hero_cta();
-            self.update_cleanup_selection();
-            self.layout();
-            return;
-        }
-        if self.catalog_worker.is_some() {
-            self.controls.clean.show(false);
-            self.controls.done.show(false);
-            self.apply_scan_stage_visibility(true);
-            self.redraw();
-            return;
-        }
-        let count = self.preview_items.len();
-        self.apply_scan_stage_visibility(false);
-        self.controls.review_label.text(copy::PREVIEW_TITLE);
-        self.controls.clean.show(false);
-        self.controls.done.show(false);
-        populate_owner_listbox(self.controls.leftovers, count);
-        let has_rows = count > 0;
-        self.controls.leftovers.show(has_rows);
-        self.controls.review_help.show(has_rows);
-        self.controls.empty_title.show(!has_rows);
-        self.controls.empty_help.show(!has_rows);
-        if has_rows {
-            self.controls.review_help.text(copy::PREVIEW_HELP);
-        } else {
-            let (title, help) = if self.preview_loading {
-                (copy::PREVIEW_LOADING_TITLE, copy::PREVIEW_LOADING_HELP)
-            } else if let Some(app) = self.selected() {
-                if !app.classic() {
-                    (copy::PREVIEW_STORE_TITLE, copy::PREVIEW_STORE_HELP)
-                } else {
-                    (copy::PREVIEW_NONE_TITLE, copy::PREVIEW_NONE_HELP)
-                }
-            } else {
-                (copy::REVIEW_WAIT_TITLE, copy::REVIEW_WAIT_HELP)
-            };
-            self.controls.empty_title.text(title);
-            self.controls.empty_help.text(help);
-        }
-        self.sync_hero_cta();
-        self.layout();
+        self.sort_by_size = !self.sort_by_size;
+        self.sort_filtered();
+        self.invalidate();
     }
 
     fn toggle_leftover(&mut self, index: Option<usize>) {
         let Some(review) = &mut self.review else {
             return;
         };
-        let Some(idx) = index.or_else(|| listbox_selected(self.controls.leftovers)) else {
+        let Some(idx) = index else {
             return;
         };
         if idx >= review.candidates.len() {
@@ -1404,34 +1419,14 @@ impl State {
         if !review.checked.remove(&idx) {
             review.checked.insert(idx);
         }
-        unsafe { InvalidateRect(self.controls.leftovers.0, std::ptr::null(), 0) };
-        self.update_cleanup_selection();
-    }
-
-    fn update_cleanup_selection(&self) {
-        let Some(review) = &self.review else { return };
-        let checked = review.checked.len();
-        if checked == 0 {
-            self.controls.review_help.text(copy::REMAINING);
-            self.controls.clean.text(copy::CLEAN);
-        } else {
-            self.controls
-                .review_help
-                .text(&copy::selected_count(checked, review.candidates.len()));
-            self.controls.clean.text(&copy::cleanup_button(checked));
-        }
-        self.actions();
+        self.invalidate();
     }
 
     fn uninstall(&mut self) {
-        if self.review.is_some()
-            || self.catalog_worker.is_some()
-            || self.action_worker.is_some()
-            || self.pending.is_some()
-        {
+        if self.review.is_some() || self.action_worker.is_some() || self.pending.is_some() {
             return;
         }
-        let Some(app) = self.selected().cloned() else {
+        let Some(app) = self.selected_app().cloned() else {
             return;
         };
         if app.uninstaller == Uninstaller::Settings {
@@ -1468,7 +1463,7 @@ impl State {
         match result {
             Ok(result) => {
                 if result == UninstallResult::Removed {
-                    self.apps.retain(|row| row.id != app.id);
+                    self.apps.retain(|r| r.id != app.id);
                     self.icons.remove(&app.id);
                     self.app_sizes.remove(&app.id);
                     self.populate_apps();
@@ -1484,18 +1479,8 @@ impl State {
                     candidates,
                     checked: HashSet::new(),
                 });
-                self.render_panel();
-                self.details();
-                self.actions();
-                if self
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| !review.candidates.is_empty())
-                {
-                    self.controls.leftovers.focus();
-                } else {
-                    self.controls.done.focus();
-                }
+                self.anim.snap_scroll(0.0);
+                self.invalidate();
             }
             Some(Err(error)) => message(self.window, copy::ERROR, &error.to_string()),
             None => {}
@@ -1511,7 +1496,7 @@ impl State {
         indices.sort_unstable();
         let choices: Vec<_> = indices
             .into_iter()
-            .filter_map(|index| review.candidates.get(index).cloned())
+            .filter_map(|i| review.candidates.get(i).cloned())
             .collect();
         if choices.is_empty() {
             self.set_mode_status(Mode::Apps, copy::SELECT_ITEMS);
@@ -1534,7 +1519,7 @@ impl State {
 
     fn cleaned(&mut self, attempted: usize, result: io::Result<CleanupResult>) {
         let result = match result {
-            Ok(result) => result,
+            Ok(r) => r,
             Err(error) => return self.show_error(&error),
         };
         let status = copy::cleanup_result(
@@ -1546,16 +1531,15 @@ impl State {
         if let Some(review) = &mut self.review {
             review
                 .candidates
-                .retain(|candidate| !result.removed.contains(candidate.location().as_ref()));
+                .retain(|c| !result.removed.contains(c.location().as_ref()));
             review.checked.clear();
-            self.render_panel();
         }
         if !result.failures.is_empty() {
             let details: Vec<_> = result
                 .failures
                 .iter()
                 .take(5)
-                .map(|(path, error)| format!("{path}\n{error}"))
+                .map(|(p, e)| format!("{p}\n{e}"))
                 .collect();
             message(
                 self.window,
@@ -1564,11 +1548,7 @@ impl State {
             );
         }
         if !result.backups.is_empty() {
-            let paths: Vec<_> = result
-                .backups
-                .iter()
-                .map(|path| path.to_string_lossy())
-                .collect();
+            let paths: Vec<_> = result.backups.iter().map(|p| p.to_string_lossy()).collect();
             message(self.window, copy::BACKUPS, &paths.join("\n"));
         }
     }
@@ -1576,15 +1556,11 @@ impl State {
     fn finish_review(&mut self) {
         if self.action_worker.is_none() {
             self.review = None;
+            self.app_preview_mode = false;
             self.preview_app = None;
-            self.preview_report = None;
             self.preview_items.clear();
-            self.controls.clean.text(copy::CLEAN);
-            self.render_panel();
-            self.details();
-            self.request_preview();
-            self.actions();
-            self.controls.search.focus();
+            self.anim.snap_scroll(0.0);
+            self.invalidate();
         }
     }
 
@@ -1592,16 +1568,13 @@ impl State {
     // Smart Clean mode
     // -------------------------------------------------------------------------
 
-    fn toggle_or_start_smart_scan(&mut self) {
+    fn cancel_smart_scan(&mut self) {
         if let Some((flag, _)) = self.smart_scan_worker.take() {
             flag.store(true, Ordering::Relaxed);
             self.set_mode_status(Mode::SmartClean, copy::SCAN_CANCELED);
-            self.render_clean_panel();
-            self.set_motion();
-            self.actions();
-            return;
+            self.ensure_frame_timer();
+            self.invalidate();
         }
-        self.start_smart_scan();
     }
 
     fn start_smart_scan(&mut self) {
@@ -1625,122 +1598,40 @@ impl State {
             Ok(_) => {
                 self.smart_scan_worker = Some((cancel, rx));
                 self.set_mode_status(Mode::SmartClean, copy::SCANNING_PC);
-                self.render_clean_panel();
-                self.set_motion();
-                self.actions();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
     }
 
     fn smart_scanned(&mut self, items: Vec<CleanItem>) {
-        let total_bytes: u64 = items.iter().map(|item| item.bytes).sum();
+        let total: u64 = items.iter().map(|i| i.bytes).sum();
         let count = items.len();
         self.clean_items = items;
         self.clean_checked
-            .retain(|id| self.clean_items.iter().any(|item| &item.id == id));
+            .retain(|id| self.clean_items.iter().any(|i| &i.id == id));
         self.clean_scanned = true;
-        self.populate_clean_categories();
-        self.render_clean_panel();
-        self.details();
+        self.rebuild_clean_visible();
         self.set_mode_status(
             Mode::SmartClean,
-            &format!(
-                "Scan complete: {count} item(s), {} reclaimable",
-                copy::format_bytes(total_bytes)
-            ),
+            &format!("Found {count} item(s), {}", copy::format_bytes(total)),
         );
+        self.anim.trigger_view_reveal();
+        self.invalidate();
     }
 
-    fn populate_clean_categories(&mut self) {
-        self.clean_category_rows.clear();
-        let total_bytes: u64 = self.clean_items.iter().map(|item| item.bytes).sum();
-        self.clean_category_rows.push(CleanCategoryRow {
-            category: None,
-            bytes: total_bytes,
-            count: self.clean_items.len(),
-        });
-        for category in CleanCategory::ALL {
-            let mut bytes = 0_u64;
-            let mut count = 0_usize;
-            for item in &self.clean_items {
-                if item.category == category {
-                    bytes = bytes.saturating_add(item.bytes);
-                    count += 1;
-                }
-            }
-            self.clean_category_rows.push(CleanCategoryRow {
-                category: Some(category),
-                bytes,
-                count,
-            });
-        }
-        populate_owner_listbox(self.controls.clean_cats, self.clean_category_rows.len());
-        let select_idx = self
-            .clean_selected_category
-            .and_then(|cat| {
-                self.clean_category_rows
-                    .iter()
-                    .position(|r| r.category == Some(cat))
-            })
-            .unwrap_or(0);
-        self.controls.clean_cats.send(0x0186, select_idx, 0);
-        self.controls
-            .count
-            .text(&format!("{}", self.clean_items.len()));
-    }
-
-    fn clean_category_changed(&mut self) {
-        let Some(idx) = listbox_selected(self.controls.clean_cats) else {
-            return;
-        };
-        if let Some(cat_row) = self.clean_category_rows.get(idx) {
-            self.clean_selected_category = cat_row.category;
-            self.render_clean_panel();
-            self.details();
-            self.actions();
-        }
-    }
-
-    fn render_clean_panel(&mut self) {
-        if self.mode != Mode::SmartClean {
-            return;
-        }
-        if self.smart_scan_worker.is_some() {
-            self.apply_scan_stage_visibility(true);
-            self.update_clean_buttons();
-            self.redraw();
-            return;
-        }
-        self.apply_scan_stage_visibility(false);
+    fn rebuild_clean_visible(&mut self) {
         self.clean_visible.clear();
         for (idx, item) in self.clean_items.iter().enumerate() {
             if self
                 .clean_selected_category
-                .is_none_or(|cat| item.category == cat)
+                .is_none_or(|c| item.category == c)
             {
                 self.clean_visible.push(idx);
             }
         }
-        populate_owner_listbox(self.controls.clean_list, self.clean_visible.len());
-
-        let has_rows = !self.clean_visible.is_empty();
-        self.controls.clean_list.show(has_rows);
-        self.controls.review_help.show(has_rows);
-        self.controls.empty_title.show(!has_rows);
-        self.controls.empty_help.show(!has_rows);
-        self.controls.review_label.text(copy::CLEAN_ITEMS_TITLE);
-        self.controls.review_help.text(copy::CLEAN_ITEMS_HELP);
-        if !self.clean_scanned {
-            self.controls.empty_title.text(copy::CLEAN_EMPTY_TITLE);
-            self.controls.empty_help.text(copy::CLEAN_EMPTY_HELP);
-        } else if !has_rows {
-            self.controls.empty_title.text(copy::CLEAN_NONE_TITLE);
-            self.controls.empty_help.text(copy::CLEAN_NONE_HELP);
-        }
-        self.sync_hero_cta();
-        self.update_clean_buttons();
-        self.layout();
+        self.anim.clamp_scroll(self.frame.max_scroll());
     }
 
     fn toggle_clean_item(&mut self, index: Option<usize>) {
@@ -1750,37 +1641,15 @@ impl State {
         {
             return;
         }
-        let Some(row) = index.or_else(|| listbox_selected(self.controls.clean_list)) else {
+        let Some(row) = index else { return };
+        let Some(&idx) = self.clean_visible.get(row) else {
             return;
         };
-        let Some(&item_idx) = self.clean_visible.get(row) else {
-            return;
-        };
-        let id = self.clean_items[item_idx].id.clone();
+        let id = self.clean_items[idx].id.clone();
         if !self.clean_checked.remove(&id) {
             self.clean_checked.insert(id);
         }
-        unsafe { InvalidateRect(self.controls.clean_list.0, std::ptr::null(), 0) };
-        self.update_clean_buttons();
-        self.details();
-        self.actions();
-    }
-
-    fn update_clean_buttons(&self) {
-        let count = self.clean_checked.len();
-        self.controls
-            .clean_run
-            .text(&copy::smart_clean_button(count));
-        self.controls
-            .clean_mode
-            .text(copy::delete_mode_label(self.clean_mode));
-        self.controls
-            .clean_scan
-            .text(if self.smart_scan_worker.is_some() {
-                copy::CANCEL_SCAN
-            } else {
-                copy::SCAN_PC
-            });
+        self.invalidate();
     }
 
     fn toggle_clean_mode(&mut self) {
@@ -1791,42 +1660,22 @@ impl State {
             DeleteMode::RecycleBin => DeleteMode::Permanent,
             DeleteMode::Permanent => DeleteMode::RecycleBin,
         };
-        self.update_clean_buttons();
-        self.details();
-        unsafe { InvalidateRect(self.controls.clean_mode.0, std::ptr::null(), 0) };
+        self.invalidate();
     }
 
     fn select_safe_clean_items(&mut self) {
-        if self.smart_scan_worker.is_some()
-            || self.action_worker.is_some()
-            || self.pending.is_some()
-        {
-            return;
-        }
-        for &item_idx in &self.clean_visible {
-            let item = &self.clean_items[item_idx];
+        for &idx in &self.clean_visible {
+            let item = &self.clean_items[idx];
             if item.safety == cleaner::SafetyLevel::Safe {
                 self.clean_checked.insert(item.id.clone());
             }
         }
-        unsafe { InvalidateRect(self.controls.clean_list.0, std::ptr::null(), 0) };
-        self.update_clean_buttons();
-        self.details();
-        self.actions();
+        self.invalidate();
     }
 
     fn clear_clean_selection(&mut self) {
-        if self.smart_scan_worker.is_some()
-            || self.action_worker.is_some()
-            || self.pending.is_some()
-        {
-            return;
-        }
         self.clean_checked.clear();
-        unsafe { InvalidateRect(self.controls.clean_list.0, std::ptr::null(), 0) };
-        self.update_clean_buttons();
-        self.details();
-        self.actions();
+        self.invalidate();
     }
 
     fn request_smart_clean(&mut self) {
@@ -1839,7 +1688,7 @@ impl State {
         let items: Vec<CleanItem> = self
             .clean_items
             .iter()
-            .filter(|item| self.clean_checked.contains(&item.id))
+            .filter(|i| self.clean_checked.contains(&i.id))
             .cloned()
             .collect();
         if items.is_empty() {
@@ -1903,12 +1752,10 @@ impl State {
         );
         self.set_mode_status(Mode::SmartClean, &summary);
         self.clean_items
-            .retain(|item| !outcome.removed_ids.contains(&item.id));
+            .retain(|i| !outcome.removed_ids.contains(&i.id));
         self.clean_checked
             .retain(|id| !outcome.removed_ids.contains(id));
-        self.populate_clean_categories();
-        self.render_clean_panel();
-        self.details();
+        self.rebuild_clean_visible();
 
         if !outcome.retry_items.is_empty()
             && !outcome.locking_apps.is_empty()
@@ -1930,9 +1777,8 @@ impl State {
             );
             return;
         }
-
         if !outcome.failures.is_empty() || outcome.needs_admin {
-            let mut body = summary.clone();
+            let mut body = summary;
             if outcome.needs_admin {
                 body.push_str("\n\n");
                 body.push_str(copy::ADMIN_NEEDED_HINT);
@@ -1942,7 +1788,7 @@ impl State {
                     .failures
                     .iter()
                     .take(6)
-                    .map(|(path, err)| format!("{path}\n{err}"))
+                    .map(|(p, e)| format!("{p}\n{e}"))
                     .collect();
                 body.push_str("\n\n");
                 body.push_str(&details.join("\n\n"));
@@ -1954,17 +1800,13 @@ impl State {
     }
 
     fn explore_selected_clean_item(&self) {
-        let Some(row) = listbox_selected(self.controls.clean_list) else {
+        let Some(row) = self.clean_selected_row else {
             return;
         };
-        let Some(&item_idx) = self.clean_visible.get(row) else {
+        let Some(&idx) = self.clean_visible.get(row) else {
             return;
         };
-        let Some(path) = self.clean_items[item_idx]
-            .action
-            .target_path()
-            .map(PathBuf::from)
-        else {
+        let Some(path) = self.clean_items[idx].action.target_path().map(PathBuf::from) else {
             return;
         };
         self.spawn_tool(move || shell::reveal_in_explorer(&path));
@@ -1987,33 +1829,25 @@ impl State {
         if self.selected_drive >= self.drives.len() {
             self.selected_drive = 0;
         }
-        populate_owner_listbox(self.controls.disk_drives, self.drives.len());
-        if !self.drives.is_empty() {
-            self.controls
-                .disk_drives
-                .send(0x0186, self.selected_drive, 0);
-        }
-        self.controls.count.text(&format!("{}", self.drives.len()));
     }
 
-    fn toggle_or_start_disk_scan(&mut self) {
+    fn cancel_disk_scan(&mut self) {
         if let Some((flag, _)) = self.disk_scan_worker.take() {
             flag.store(true, Ordering::Relaxed);
             self.set_mode_status(Mode::DiskAnalyzer, copy::SCAN_CANCELED);
-            self.render_analyzer_panel();
-            self.set_motion();
-            self.actions();
-            return;
+            self.ensure_frame_timer();
+            self.invalidate();
         }
-        self.start_disk_scan_selected();
     }
 
     fn start_disk_scan_selected(&mut self) {
+        if self.drives.is_empty() {
+            self.refresh_drives();
+        }
         let Some(drive) = self.drives.get(self.selected_drive) else {
             return;
         };
-        let root = drive.root.clone();
-        self.start_disk_scan(root);
+        self.start_disk_scan(drive.root.clone());
     }
 
     fn start_disk_scan(&mut self, root: PathBuf) {
@@ -2035,9 +1869,8 @@ impl State {
             Ok(_) => {
                 self.disk_scan_worker = Some((cancel, rx));
                 self.set_mode_status(Mode::DiskAnalyzer, copy::SCANNING_DISK);
-                self.render_analyzer_panel();
-                self.set_motion();
-                self.actions();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
@@ -2046,71 +1879,33 @@ impl State {
     fn disk_scanned(&mut self, result: io::Result<AnalyzerSnapshot>) {
         match result {
             Ok(snapshot) => {
-                let status = format!(
-                    "Analyzed {}: {}",
-                    snapshot.root.display(),
-                    copy::format_bytes(snapshot.total_bytes)
+                self.set_mode_status(
+                    Mode::DiskAnalyzer,
+                    &format!(
+                        "Analyzed {}: {}",
+                        snapshot.root.display(),
+                        copy::format_bytes(snapshot.total_bytes)
+                    ),
                 );
                 self.snapshot = Some(snapshot);
-                self.render_analyzer_panel();
-                self.details();
-                self.set_mode_status(Mode::DiskAnalyzer, &status);
+                self.disk_selected_row = None;
+                self.anim.snap_scroll(0.0);
+                self.anim.trigger_view_reveal();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
     }
 
     fn analyzer_rows(&self) -> &[AnalyzerEntry] {
-        let Some(snapshot) = &self.snapshot else {
+        let Some(snap) = &self.snapshot else {
             return &[];
         };
         if self.showing_files {
-            &snapshot.large_files
+            &snap.large_files
         } else {
-            &snapshot.entries
+            &snap.entries
         }
-    }
-
-    fn render_analyzer_panel(&mut self) {
-        if self.mode != Mode::DiskAnalyzer {
-            return;
-        }
-        self.controls
-            .disk_scan
-            .text(if self.disk_scan_worker.is_some() {
-                copy::CANCEL_SCAN
-            } else {
-                copy::SCAN_DRIVE
-            });
-        if self.disk_scan_worker.is_some() {
-            self.apply_scan_stage_visibility(true);
-            unsafe {
-                InvalidateRect(self.controls.disk_folders.0, std::ptr::null(), 0);
-                InvalidateRect(self.controls.disk_files.0, std::ptr::null(), 0);
-            }
-            self.redraw();
-            return;
-        }
-        self.apply_scan_stage_visibility(false);
-        let count = self.analyzer_rows().len();
-        populate_owner_listbox(self.controls.disk_list, count);
-        let has_rows = count > 0;
-        self.controls.disk_list.show(has_rows);
-        self.controls.review_help.show(has_rows);
-        self.controls.empty_title.show(!has_rows);
-        self.controls.empty_help.show(!has_rows);
-        self.controls.review_label.text(copy::ANALYZER_TITLE);
-        self.controls.review_help.text(copy::ANALYZER_HELP);
-        if !has_rows {
-            self.controls.empty_title.text(copy::ANALYZER_EMPTY_TITLE);
-            self.controls.empty_help.text(copy::ANALYZER_EMPTY_HELP);
-        }
-        self.sync_hero_cta();
-        unsafe {
-            InvalidateRect(self.controls.disk_folders.0, std::ptr::null(), 0);
-            InvalidateRect(self.controls.disk_files.0, std::ptr::null(), 0);
-        }
-        self.layout();
     }
 
     fn set_analyzer_view(&mut self, files: bool) {
@@ -2118,9 +1913,9 @@ impl State {
             return;
         }
         self.showing_files = files;
-        self.render_analyzer_panel();
-        self.details();
-        self.actions();
+        self.disk_selected_row = None;
+        self.anim.snap_scroll(0.0);
+        self.invalidate();
     }
 
     fn analyzer_open_selected(&mut self) {
@@ -2128,47 +1923,43 @@ impl State {
         {
             return;
         }
-        let Some(idx) = listbox_selected(self.controls.disk_list) else {
+        let Some(idx) = self.disk_selected_row else {
             return;
         };
         let Some(entry) = self.analyzer_rows().get(idx) else {
             return;
         };
+        let path = entry.path.clone();
         if entry.is_dir {
-            let path = entry.path.clone();
             self.start_disk_scan(path);
         } else {
-            let path = entry.path.clone();
             self.spawn_tool(move || shell::reveal_in_explorer(&path));
         }
     }
 
     fn analyzer_up(&mut self) {
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        if let Some(parent) = snapshot.root.parent() {
-            let parent = parent.to_path_buf();
-            self.start_disk_scan(parent);
+        let Some(snap) = &self.snapshot else { return };
+        if let Some(parent) = snap.root.parent() {
+            self.start_disk_scan(parent.to_path_buf());
         }
     }
 
     fn analyzer_explore_selected(&self) {
-        let path = listbox_selected(self.controls.disk_list)
-            .and_then(|idx| self.analyzer_rows().get(idx))
-            .map(|entry| entry.path.clone())
+        let path = self
+            .disk_selected_row
+            .and_then(|i| self.analyzer_rows().get(i))
+            .map(|e| e.path.clone())
             .or_else(|| self.snapshot.as_ref().map(|s| s.root.clone()));
-        if let Some(path) = path {
-            self.spawn_tool(move || shell::reveal_in_explorer(&path));
+        if let Some(p) = path {
+            self.spawn_tool(move || shell::reveal_in_explorer(&p));
         }
     }
 
-    fn selected_disk_entry(&self) -> Option<&AnalyzerEntry> {
-        listbox_selected(self.controls.disk_list).and_then(|idx| self.analyzer_rows().get(idx))
-    }
-
     fn disk_selection_changed(&mut self) {
-        if let Some(entry) = self.selected_disk_entry() {
+        if let Some(entry) = self
+            .disk_selected_row
+            .and_then(|i| self.analyzer_rows().get(i))
+        {
             match entry.protection {
                 PathProtection::SystemLocked => {
                     self.set_mode_status(Mode::DiskAnalyzer, copy::DISK_PROTECTED_STATUS);
@@ -2176,19 +1967,10 @@ impl State {
                 PathProtection::ContainerOnly => {
                     self.set_mode_status(Mode::DiskAnalyzer, copy::DISK_CONTAINER_STATUS);
                 }
-                PathProtection::Deletable => {
-                    if let Some(snapshot) = &self.snapshot {
-                        let status = format!(
-                            "Analyzed {}: {}",
-                            snapshot.root.display(),
-                            copy::format_bytes(snapshot.total_bytes)
-                        );
-                        self.set_mode_status(Mode::DiskAnalyzer, &status);
-                    }
-                }
+                PathProtection::Deletable => {}
             }
         }
-        self.actions();
+        self.invalidate();
     }
 
     fn analyzer_recycle_selected(&mut self) {
@@ -2196,20 +1978,20 @@ impl State {
         {
             return;
         }
-        let Some(entry) = self.selected_disk_entry() else {
+        let Some(entry) = self
+            .disk_selected_row
+            .and_then(|i| self.analyzer_rows().get(i))
+        else {
             self.set_mode_status(Mode::DiskAnalyzer, copy::ANALYZER_NO_SELECTION);
             return;
         };
-        match entry.protection {
-            PathProtection::SystemLocked => {
-                self.set_mode_status(Mode::DiskAnalyzer, copy::DISK_PROTECTED_STATUS);
-                return;
-            }
-            PathProtection::ContainerOnly => {
-                self.set_mode_status(Mode::DiskAnalyzer, copy::DISK_CONTAINER_STATUS);
-                return;
-            }
-            PathProtection::Deletable => {}
+        if entry.protection != PathProtection::Deletable {
+            let msg = match entry.protection {
+                PathProtection::SystemLocked => copy::DISK_PROTECTED_STATUS,
+                _ => copy::DISK_CONTAINER_STATUS,
+            };
+            self.set_mode_status(Mode::DiskAnalyzer, msg);
+            return;
         }
         self.ask(Pending::RecyclePath {
             path: entry.path.clone(),
@@ -2228,20 +2010,19 @@ impl State {
     fn disk_recycled(&mut self, path: PathBuf, result: io::Result<()>) {
         match result {
             Ok(()) => {
-                if let Some(snapshot) = &mut self.snapshot {
-                    let removed_bytes = snapshot
+                if let Some(snap) = &mut self.snapshot {
+                    let removed_bytes = snap
                         .entries
                         .iter()
-                        .chain(snapshot.large_files.iter())
+                        .chain(snap.large_files.iter())
                         .find(|e| e.path == path)
                         .map_or(0, |e| e.bytes);
-                    snapshot.entries.retain(|e| e.path != path);
-                    snapshot.large_files.retain(|e| e.path != path);
-                    snapshot.total_bytes = snapshot.total_bytes.saturating_sub(removed_bytes);
+                    snap.entries.retain(|e| e.path != path);
+                    snap.large_files.retain(|e| e.path != path);
+                    snap.total_bytes = snap.total_bytes.saturating_sub(removed_bytes);
                 }
+                self.disk_selected_row = None;
                 self.refresh_drives();
-                self.render_analyzer_panel();
-                self.details();
                 self.set_mode_status(
                     Mode::DiskAnalyzer,
                     &format!("Moved to Recycle Bin: {}", path.display()),
@@ -2268,9 +2049,8 @@ impl State {
             Ok(_) => {
                 self.repair_scan_worker = Some(rx);
                 self.set_mode_status(Mode::SystemRepair, copy::REPAIR_SCANNING);
-                self.render_repair_panel();
-                self.set_motion();
-                self.actions();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
@@ -2278,7 +2058,6 @@ impl State {
 
     fn repair_scanned(&mut self, report: RepairScanReport) {
         let mut merged = report.issues;
-        // Keep any user-added AppScan items across re-scans unless fixed.
         for item in self.repair_items.drain(..) {
             if item.category == RepairCategory::AppScan
                 && !merged.iter().any(|existing| existing.id == item.id)
@@ -2289,167 +2068,53 @@ impl State {
         self.repair_items = merged;
         self.repair_scanned_count = report.scanned_count;
         self.repair_checked
-            .retain(|id| self.repair_items.iter().any(|item| &item.id == id));
+            .retain(|id| self.repair_items.iter().any(|i| &i.id == id));
         self.repair_scanned = true;
-        self.populate_repair_categories();
-        self.render_repair_panel();
-        self.details();
-        let issues = self.repair_items.len();
-        let status = if issues == 0 {
-            format!(
-                "Scan complete: verified {} components — no missing DLLs or runtimes",
-                report.scanned_count
-            )
-        } else {
-            format!(
-                "Scan complete: {issues} issue(s) found across {} checks",
-                report.scanned_count
-            )
-        };
-        self.set_mode_status(Mode::SystemRepair, &status);
+        self.rebuild_repair_visible();
+        self.anim.trigger_view_reveal();
+        self.invalidate();
     }
 
-    fn populate_repair_categories(&mut self) {
-        self.repair_category_rows.clear();
-        let total_all = self.repair_items.len();
-        self.repair_category_rows.push(RepairCategoryRow {
-            category: None,
-            total: total_all,
-            issues: total_all,
-        });
-        for category in RepairCategory::ALL {
-            let count = self
-                .repair_items
-                .iter()
-                .filter(|item| item.category == category)
-                .count();
-            self.repair_category_rows.push(RepairCategoryRow {
-                category: Some(category),
-                total: count,
-                issues: count,
-            });
-        }
-        populate_owner_listbox(self.controls.repair_cats, self.repair_category_rows.len());
-        let select_idx = self
-            .repair_selected_category
-            .and_then(|cat| {
-                self.repair_category_rows
-                    .iter()
-                    .position(|r| r.category == Some(cat))
-            })
-            .unwrap_or(0);
-        self.controls.repair_cats.send(0x0186, select_idx, 0);
-        if self.mode == Mode::SystemRepair {
-            self.controls
-                .count
-                .text(&format!("{}", self.repair_items.len()));
-        }
-    }
-
-    fn repair_category_changed(&mut self) {
-        let Some(idx) = listbox_selected(self.controls.repair_cats) else {
-            return;
-        };
-        if let Some(row) = self.repair_category_rows.get(idx) {
-            self.repair_selected_category = row.category;
-            self.render_repair_panel();
-            self.details();
-            self.actions();
-        }
-    }
-
-    fn render_repair_panel(&mut self) {
-        if self.mode != Mode::SystemRepair {
-            return;
-        }
-        if self.repair_busy() {
-            self.apply_scan_stage_visibility(true);
-            self.controls
-                .repair_run
-                .text(&copy::repair_button(self.repair_checked.len()));
-            self.redraw();
-            return;
-        }
-        self.apply_scan_stage_visibility(false);
+    fn rebuild_repair_visible(&mut self) {
         self.repair_visible.clear();
         for (idx, item) in self.repair_items.iter().enumerate() {
             if self
                 .repair_selected_category
-                .is_none_or(|cat| item.category == cat)
+                .is_none_or(|c| item.category == c)
             {
                 self.repair_visible.push(idx);
             }
         }
-        populate_owner_listbox(self.controls.repair_list, self.repair_visible.len());
-        let has_rows = !self.repair_visible.is_empty();
-        self.controls.repair_list.show(has_rows);
-        self.controls.review_help.show(has_rows);
-        self.controls.empty_title.show(!has_rows);
-        self.controls.empty_help.show(!has_rows);
-        self.controls.review_label.text(copy::REPAIR_ITEMS_TITLE);
-        self.controls.review_help.text(copy::REPAIR_ITEMS_HELP);
-        if self.repair_scanned && !has_rows && self.repair_selected_category.is_none() {
-            self.controls.empty_title.text(copy::REPAIR_HEALTHY_TITLE);
-            self.controls.empty_help.text(copy::REPAIR_HEALTHY_HELP);
-        } else if !has_rows {
-            self.controls.empty_title.text(copy::REPAIR_EMPTY_TITLE);
-            self.controls.empty_help.text(copy::REPAIR_EMPTY_HELP);
-        }
-        self.sync_hero_cta();
-        self.controls
-            .repair_run
-            .text(&copy::repair_button(self.repair_checked.len()));
-        self.layout();
+        self.anim.clamp_scroll(self.frame.max_scroll());
     }
 
     fn toggle_repair_item(&mut self, index: Option<usize>) {
         if self.repair_busy() || self.action_worker.is_some() || self.pending.is_some() {
             return;
         }
-        let Some(row) = index.or_else(|| listbox_selected(self.controls.repair_list)) else {
+        let Some(row) = index else { return };
+        let Some(&idx) = self.repair_visible.get(row) else {
             return;
         };
-        let Some(&item_idx) = self.repair_visible.get(row) else {
-            return;
-        };
-        let id = self.repair_items[item_idx].id.clone();
+        let id = self.repair_items[idx].id.clone();
         if !self.repair_checked.remove(&id) {
             self.repair_checked.insert(id);
         }
-        unsafe { InvalidateRect(self.controls.repair_list.0, std::ptr::null(), 0) };
-        self.controls
-            .repair_run
-            .text(&copy::repair_button(self.repair_checked.len()));
-        self.details();
-        self.actions();
+        self.invalidate();
     }
 
     fn select_missing_repairs(&mut self) {
-        if self.repair_busy() || self.action_worker.is_some() || self.pending.is_some() {
-            return;
-        }
         for &idx in &self.repair_visible {
             if let Some(item) = self.repair_items.get(idx) {
                 self.repair_checked.insert(item.id.clone());
             }
         }
-        unsafe { InvalidateRect(self.controls.repair_list.0, std::ptr::null(), 0) };
-        self.controls
-            .repair_run
-            .text(&copy::repair_button(self.repair_checked.len()));
-        self.details();
-        self.actions();
+        self.invalidate();
     }
 
     fn clear_repair_selection(&mut self) {
-        if self.repair_busy() || self.action_worker.is_some() || self.pending.is_some() {
-            return;
-        }
         self.repair_checked.clear();
-        unsafe { InvalidateRect(self.controls.repair_list.0, std::ptr::null(), 0) };
-        self.controls.repair_run.text(&copy::repair_button(0));
-        self.details();
-        self.actions();
+        self.invalidate();
     }
 
     fn add_repair_item(&mut self, item: RepairItem, check: bool) -> bool {
@@ -2470,16 +2135,14 @@ impl State {
         if self.repair_busy() || self.action_worker.is_some() || self.pending.is_some() {
             return;
         }
-        let query = self.controls.repair_dll_input.read_text();
+        let query = self.dll_edit.read_text();
         let result = repair::lookup_dll(&query);
         if let Some(item) = result.repair_item.clone() {
-            let check = item.action != repair::RepairAction::InfoOnly;
+            let check = item.action != RepairAction::InfoOnly;
             self.add_repair_item(item, check);
             self.repair_selected_category = None;
-            self.populate_repair_categories();
-            self.render_repair_panel();
-            self.details();
-            self.actions();
+            self.rebuild_repair_visible();
+            self.invalidate();
         }
         message(
             self.window,
@@ -2509,9 +2172,8 @@ impl State {
             Ok(_) => {
                 self.folder_scan_worker = Some((cancel, rx));
                 self.set_mode_status(Mode::SystemRepair, copy::SCANNING_FOLDER);
-                self.render_repair_panel();
-                self.set_motion();
-                self.actions();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
@@ -2522,37 +2184,23 @@ impl State {
             Ok(report) => {
                 let mut added = 0_usize;
                 for item in report.repair_items.clone() {
-                    let check = item.action != repair::RepairAction::InfoOnly;
+                    let check = item.action != RepairAction::InfoOnly;
                     if self.add_repair_item(item, check) {
                         added += 1;
                     }
                 }
                 if !report.repair_items.is_empty() {
                     self.repair_selected_category = None;
-                    self.populate_repair_categories();
                 }
-                self.render_repair_panel();
-                self.details();
-                self.actions();
-                self.set_mode_status(
-                    Mode::SystemRepair,
-                    &format!(
-                        "Scanned {} executable(s) in {}: {} missing DLL(s)",
-                        report.files_scanned,
-                        report.folder_name,
-                        report.missing_dlls.len()
-                    ),
-                );
+                self.rebuild_repair_visible();
+                self.invalidate();
                 message(
                     self.window,
                     copy::FOLDER_SCAN_TITLE,
                     &copy::folder_scan_message(&report, added),
                 );
             }
-            Err(error) => {
-                self.render_repair_panel();
-                self.show_error(&error);
-            }
+            Err(error) => self.show_error(&error),
         }
     }
 
@@ -2581,14 +2229,11 @@ impl State {
                                 category: RepairCategory::AppScan,
                                 status: repair::RepairStatus::Missing,
                                 title: dll.clone(),
-                                detail: format!(
-                                    "Missing dependency required by {}",
-                                    report.file_name
-                                ),
+                                detail: format!("Missing dependency for {}", report.file_name),
                                 status_note: "Reinstall the app or game to restore safely"
                                     .to_owned(),
                                 requires_admin: false,
-                                action: repair::RepairAction::InfoOnly,
+                                action: RepairAction::InfoOnly,
                             },
                             false,
                         );
@@ -2596,10 +2241,8 @@ impl State {
                 }
                 if !report.missing_dlls.is_empty() {
                     self.repair_selected_category = None;
-                    self.populate_repair_categories();
-                    self.render_repair_panel();
-                    self.details();
-                    self.actions();
+                    self.rebuild_repair_visible();
+                    self.invalidate();
                 }
                 message(
                     self.window,
@@ -2630,9 +2273,8 @@ impl State {
             Ok(_) => {
                 self.sfc_verify_worker = Some(rx);
                 self.set_mode_status(Mode::SystemRepair, copy::SFC_RUNNING);
-                self.render_repair_panel();
-                self.set_motion();
-                self.actions();
+                self.ensure_frame_timer();
+                self.invalidate();
             }
             Err(error) => self.show_error(&error),
         }
@@ -2644,22 +2286,17 @@ impl State {
                 if let Some(item) = report.repair_item.clone() {
                     self.add_repair_item(item, true);
                     self.repair_selected_category = None;
-                    self.populate_repair_categories();
+                    self.rebuild_repair_visible();
                 }
-                self.render_repair_panel();
-                self.details();
-                self.actions();
                 self.set_mode_status(Mode::SystemRepair, &copy::sfc_verify_status(&report));
+                self.invalidate();
                 message(
                     self.window,
                     copy::SFC_RESULT_TITLE,
                     &copy::sfc_verify_message(&report),
                 );
             }
-            Err(error) => {
-                self.render_repair_panel();
-                self.show_error(&error);
-            }
+            Err(error) => self.show_error(&error),
         }
     }
 
@@ -2670,7 +2307,7 @@ impl State {
         let items: Vec<RepairItem> = self
             .repair_items
             .iter()
-            .filter(|item| self.repair_checked.contains(&item.id))
+            .filter(|i| self.repair_checked.contains(&i.id))
             .cloned()
             .collect();
         if items.is_empty() {
@@ -2697,7 +2334,7 @@ impl State {
             .retain(|id| !outcome.fixed_ids.contains(id));
         self.set_mode_status(Mode::SystemRepair, &summary);
         if !outcome.failures.is_empty() || outcome.needs_admin {
-            let mut body = summary.clone();
+            let mut body = summary;
             if outcome.needs_admin {
                 body.push_str("\n\n");
                 body.push_str(copy::ADMIN_NEEDED_HINT);
@@ -2707,7 +2344,7 @@ impl State {
                     .failures
                     .iter()
                     .take(6)
-                    .map(|(title, err)| format!("{title}\n{err}"))
+                    .map(|(t, e)| format!("{t}\n{e}"))
                     .collect();
                 body.push_str("\n\n");
                 body.push_str(&details.join("\n\n"));
@@ -2725,351 +2362,21 @@ impl State {
     }
 
     // -------------------------------------------------------------------------
-    // Shared hero / confirmation / actions
+    // Confirmation & shell helpers
     // -------------------------------------------------------------------------
-
-    fn details(&self) {
-        let confirming = self.pending.is_some();
-        self.controls.confirm.show(confirming);
-        self.controls.cancel.show(confirming);
-
-        self.controls
-            .uninstall
-            .show(self.mode == Mode::Apps && !confirming);
-        for ctrl in [
-            self.controls.clean_run,
-            self.controls.clean_mode,
-            self.controls.clean_safe,
-            self.controls.clean_tool,
-        ] {
-            ctrl.show(self.mode == Mode::SmartClean && !confirming);
-        }
-        for ctrl in [
-            self.controls.disk_up,
-            self.controls.disk_open,
-            self.controls.disk_folders,
-            self.controls.disk_files,
-            self.controls.disk_explore,
-            self.controls.disk_recycle,
-        ] {
-            ctrl.show(self.mode == Mode::DiskAnalyzer && !confirming);
-        }
-        for ctrl in [
-            self.controls.repair_run,
-            self.controls.repair_missing,
-            self.controls.repair_exe,
-            self.controls.repair_folder,
-        ] {
-            ctrl.show(self.mode == Mode::SystemRepair && !confirming);
-        }
-
-        if let Some(pending) = &self.pending {
-            match pending {
-                Pending::Uninstall(app) => {
-                    self.controls.app_name.text(copy::CONFIRM_UNINSTALL);
-                    self.controls.details.text(&copy::uninstall_warning(app));
-                }
-                Pending::Cleanup { choices, .. } => {
-                    let android = choices.iter().any(|item| item.kind() == Kind::AndroidData);
-                    let settings = choices
-                        .iter()
-                        .any(|item| item.kind() == Kind::RegistrySettings);
-                    self.controls.app_name.text(copy::CONFIRM_CLEANUP);
-                    self.controls.details.text(&copy::removal_warning(
-                        choices.len(),
-                        android,
-                        settings,
-                    ));
-                }
-                Pending::SmartClean { items, mode } => {
-                    let total_bytes: u64 = items.iter().map(|item| item.bytes).sum();
-                    let has_tool = items
-                        .iter()
-                        .any(|item| matches!(item.action, CleanAction::WindowsDiskCleanup(_)));
-                    self.controls.app_name.text(copy::CONFIRM_SMART_CLEAN);
-                    self.controls.details.text(&copy::smart_clean_warning(
-                        items.len(),
-                        total_bytes,
-                        *mode,
-                        has_tool,
-                    ));
-                }
-                Pending::RecyclePath { path, bytes } => {
-                    self.controls.app_name.text(copy::CONFIRM_RECYCLE_PATH);
-                    self.controls
-                        .details
-                        .text(&copy::recycle_path_warning(&path.to_string_lossy(), *bytes));
-                }
-                Pending::SystemRepair(items) => {
-                    let needs_admin = items.iter().any(|item| item.requires_admin);
-                    self.controls.app_name.text(copy::CONFIRM_REPAIR);
-                    self.controls
-                        .details
-                        .text(&copy::repair_warning(items.len(), needs_admin));
-                }
-            }
-            return;
-        }
-
-        match self.mode {
-            Mode::Apps => {
-                let app = self
-                    .review
-                    .as_ref()
-                    .map(|review| &review.app)
-                    .or_else(|| self.selected());
-                if let Some(app) = app {
-                    self.controls.app_name.text(&app.name);
-                    let meta = [copy::app_type(app), &app.version, &app.publisher]
-                        .into_iter()
-                        .filter(|value| !value.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("  |  ");
-                    let size_line = if let Some(report) =
-                        self.app_sizes.get(&app.id).or_else(|| {
-                            self.preview_report
-                                .as_ref()
-                                .filter(|_| self.preview_app.as_ref() == Some(&app.id))
-                        }) {
-                        copy::app_size_summary(report)
-                    } else if self.preview_loading || self.size_worker.is_some() {
-                        copy::SIZE_LOADING.to_owned()
-                    } else {
-                        copy::SIZE_UNAVAILABLE.to_owned()
-                    };
-                    let details = format!("{meta}\n{size_line}");
-                    self.controls.details.text(&details);
-                    self.controls
-                        .uninstall
-                        .text(if app.uninstaller == Uninstaller::Settings {
-                            copy::UNINSTALL_SETTINGS
-                        } else {
-                            copy::UNINSTALL
-                        });
-                } else {
-                    self.controls.app_name.text(copy::APP_PROMPT);
-                    self.controls.details.text(copy::PICK_APP);
-                    self.controls.uninstall.text(copy::UNINSTALL);
-                }
-            }
-            Mode::SmartClean => {
-                let total_bytes: u64 = self.clean_items.iter().map(|item| item.bytes).sum();
-                let selected_count = self.clean_checked.len();
-                let selected_bytes: u64 = self
-                    .clean_items
-                    .iter()
-                    .filter(|item| self.clean_checked.contains(&item.id))
-                    .map(|item| item.bytes)
-                    .sum();
-                if self.clean_scanned {
-                    self.controls
-                        .app_name
-                        .text(&copy::smart_summary_title(total_bytes));
-                    self.controls.details.text(&copy::smart_summary_details(
-                        selected_count,
-                        selected_bytes,
-                        self.clean_items.len(),
-                        self.clean_mode,
-                    ));
-                } else {
-                    self.controls.app_name.text(copy::MODE_CLEAN);
-                    self.controls.details.text(copy::CLEAN_EMPTY_HELP);
-                }
-            }
-            Mode::DiskAnalyzer => {
-                if let Some(snapshot) = &self.snapshot {
-                    let free = self.drives.iter().find_map(|d| {
-                        let root_str = d.root.to_string_lossy().to_ascii_lowercase();
-                        snapshot
-                            .root
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .starts_with(&root_str)
-                            .then_some(d.free_bytes)
-                    });
-                    self.controls
-                        .app_name
-                        .text(&snapshot.root.to_string_lossy());
-                    self.controls.details.text(&copy::analyzer_details(
-                        snapshot.total_bytes,
-                        free,
-                        self.analyzer_rows().len(),
-                        self.showing_files,
-                    ));
-                } else {
-                    self.controls.app_name.text(copy::MODE_ANALYZER);
-                    self.controls.details.text(copy::ANALYZER_EMPTY_HELP);
-                }
-            }
-            Mode::SystemRepair => {
-                if self.repair_scanned {
-                    self.controls.app_name.text(&copy::repair_summary_title(
-                        self.repair_items.len(),
-                        self.repair_scanned_count,
-                    ));
-                    self.controls.details.text(&copy::repair_summary_details(
-                        self.repair_checked.len(),
-                        self.repair_items.len(),
-                        self.repair_scanned_count,
-                    ));
-                } else {
-                    self.controls.app_name.text(copy::MODE_REPAIR);
-                    self.controls.details.text(copy::REPAIR_EMPTY_HELP);
-                }
-            }
-        }
-    }
-
-    fn actions(&self) {
-        let no_action = self.action_worker.is_none() && self.pending.is_none();
-        let can_switch_tabs = no_action && self.review.is_none();
-
-        // Tabs remain interactive even while background scans run!
-        for ctrl in self.controls.mode_tabs {
-            ctrl.enable(can_switch_tabs);
-        }
-        self.controls
-            .admin
-            .enable(can_switch_tabs && !self.elevated);
-        self.controls.settings.enable(true);
-
-        // Apps mode
-        let apps_idle = no_action && self.catalog_worker.is_none();
-        let apps_browsing = apps_idle && self.review.is_none();
-        self.controls.apps.enable(apps_browsing);
-        self.controls.search.enable(apps_browsing);
-        self.controls.clear.enable(apps_browsing);
-        for control in self.controls.filters {
-            control.enable(apps_browsing);
-        }
-        self.controls
-            .uninstall
-            .enable(apps_browsing && self.selected().is_some());
-        self.controls.refresh.enable(apps_browsing);
-        self.controls.sort_apps.enable(apps_browsing);
-        let reviewing = apps_idle && self.review.is_some();
-        let has_candidates = reviewing
-            && self
-                .review
-                .as_ref()
-                .is_some_and(|review| !review.candidates.is_empty());
-        self.controls.clean.enable(
-            has_candidates
-                && self
-                    .review
-                    .as_ref()
-                    .is_some_and(|review| !review.checked.is_empty()),
-        );
-        self.controls
-            .leftovers
-            .enable(has_candidates || (apps_browsing && !self.preview_items.is_empty()));
-        self.controls.done.enable(reviewing);
-
-        // Smart Clean mode (Scan button stays enabled to act as Cancel scan!)
-        let clean_scanning = self.smart_scan_worker.is_some();
-        let clean_idle = no_action && !clean_scanning;
-        self.controls.clean_cats.enable(clean_idle);
-        self.controls.clean_scan.enable(no_action);
-        self.controls
-            .clean_list
-            .enable(clean_idle && !self.clean_visible.is_empty());
-        self.controls
-            .clean_run
-            .enable(clean_idle && !self.clean_checked.is_empty());
-        self.controls.clean_mode.enable(no_action);
-        self.controls
-            .clean_safe
-            .enable(clean_idle && self.clean_scanned);
-        self.controls
-            .clean_clear
-            .enable(clean_idle && !self.clean_checked.is_empty());
-        self.controls
-            .clean_explore
-            .enable(clean_idle && listbox_selected(self.controls.clean_list).is_some());
-        self.controls.clean_tool.enable(true);
-
-        // Disk Analyzer mode (Scan button stays enabled to act as Cancel scan!)
-        let disk_scanning = self.disk_scan_worker.is_some();
-        let disk_idle = no_action && !disk_scanning;
-        let selected_disk = self.selected_disk_entry();
-        let has_disk_sel = selected_disk.is_some();
-        let can_recycle =
-            disk_idle && selected_disk.is_some_and(|e| e.protection == PathProtection::Deletable);
-        let has_parent = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.root.parent().is_some());
-        self.controls.disk_drives.enable(disk_idle);
-        self.controls
-            .disk_scan
-            .enable(no_action && (!self.drives.is_empty() || disk_scanning));
-        self.controls
-            .disk_list
-            .enable(disk_idle && !self.analyzer_rows().is_empty());
-        self.controls.disk_up.enable(disk_idle && has_parent);
-        self.controls.disk_open.enable(disk_idle && has_disk_sel);
-        self.controls
-            .disk_folders
-            .enable(disk_idle && self.snapshot.is_some());
-        self.controls
-            .disk_files
-            .enable(disk_idle && self.snapshot.is_some());
-        self.controls
-            .disk_explore
-            .enable(disk_idle && (has_disk_sel || self.snapshot.is_some()));
-        self.controls.disk_recycle.enable(can_recycle);
-
-        // System Repair mode
-        let repair_scanning = self.repair_busy();
-        let repair_idle = no_action && !repair_scanning;
-        self.controls.repair_dll_input.enable(repair_idle);
-        self.controls.repair_dll_btn.enable(repair_idle);
-        self.controls.repair_cats.enable(repair_idle);
-        self.controls.repair_scan.enable(repair_idle);
-        self.controls
-            .repair_list
-            .enable(repair_idle && !self.repair_visible.is_empty());
-        self.controls
-            .repair_run
-            .enable(repair_idle && !self.repair_checked.is_empty());
-        self.controls
-            .repair_missing
-            .enable(repair_idle && !self.repair_visible.is_empty());
-        self.controls.repair_exe.enable(repair_idle);
-        self.controls.repair_folder.enable(repair_idle);
-        self.controls
-            .repair_clear
-            .enable(repair_idle && !self.repair_checked.is_empty());
-        self.controls.repair_sfc.enable(repair_idle);
-    }
 
     fn ask(&mut self, pending: Pending) {
         self.pending = Some(pending);
-        self.sync_hero_cta();
-        self.details();
-        self.actions();
-        self.motion.reveal();
-        self.set_motion();
-        self.controls.cancel.focus();
+        self.focused = Some(HitId::ConfirmNo);
+        self.invalidate();
     }
 
     fn answer(&mut self, proceed: bool) {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        self.sync_hero_cta();
-        self.details();
-        self.actions();
-        self.motion.reveal();
-        self.set_motion();
+        self.invalidate();
         if !proceed {
-            match pending {
-                Pending::Uninstall(_) => self.controls.uninstall.focus(),
-                Pending::Cleanup { .. } => self.controls.clean.focus(),
-                Pending::SmartClean { .. } => self.controls.clean_run.focus(),
-                Pending::RecyclePath { .. } => self.controls.disk_recycle.focus(),
-                Pending::SystemRepair(_) => self.controls.repair_run.focus(),
-            }
             return;
         }
         match pending {
@@ -3106,40 +2413,32 @@ impl State {
     }
 }
 
+fn mouse_xy(l: isize) -> (i32, i32) {
+    let x = (l as u16) as i16 as i32;
+    let y = ((l >> 16) as u16) as i16 as i32;
+    (x, y)
+}
+
 unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l: isize) -> isize {
     if msg == DESTROY {
-        // The message loop owns the thread state until all child windows are destroyed.
         unsafe { PostQuitMessage(0) };
         return 0;
     }
 
-    // Handle WM_CTLCOLOR* via dedicated COLORS storage so nested paint messages
-    // never collide with STATE borrows and ListBoxes never flash white.
-    if matches!(msg, COLOR_EDIT | COLOR_LIST | COLOR_BTN | COLOR_STATIC) {
+    if msg == COLOR_EDIT {
         let brush = COLORS.with(|slot| {
             let guard = slot.borrow();
             let c = guard.as_ref()?;
             let target = l as Handle;
-            if c.edits.contains(&target) {
+            if target == c.search || target == c.dll {
                 apply_dc_colors(w as Handle, c.text, c.field);
                 Some(c.field_brush)
-            } else if c.rail_lists.contains(&target) {
-                apply_dc_colors(w as Handle, c.text, c.rail);
-                Some(c.rail_brush)
-            } else if c.surface_lists.contains(&target) {
-                apply_dc_colors(w as Handle, c.text, c.surface);
-                Some(c.surface_brush)
-            } else if msg == COLOR_BTN {
-                Some(c.hollow_brush)
-            } else if msg == COLOR_STATIC {
-                apply_dc_colors(w as Handle, c.text, c.surface);
-                Some(c.hollow_brush)
             } else {
                 None
             }
         });
-        if let Some(brush) = brush {
-            return brush as isize;
+        if let Some(b) = brush {
+            return b as isize;
         }
     }
 
@@ -3147,69 +2446,30 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
         return 1;
     }
 
-    // Handle read-only paint and geometry messages with an immutable borrow so
-    // they never contend with each other or fall back to DefWindowProcW's white fill.
-    if matches!(msg, PAINT | DRAW_ITEM | MIN_MAX) {
-        let handled = STATE.with(|state| {
-            let Ok(guard) = state.try_borrow() else {
-                return None;
-            };
-            let state = guard.as_ref()?;
-            match msg {
-                PAINT => {
-                    let has_rows = state.active_has_rows();
-                    state.appearance().paint(
-                        window,
-                        &state.motion,
-                        has_rows,
-                        state.review.is_some(),
-                        state.active_status(),
-                    );
-                    Some(0)
-                }
-                DRAW_ITEM if l != 0 => {
-                    state.draw_item(unsafe { &*(l as *const DrawItem) });
-                    Some(1)
-                }
-                MIN_MAX if l != 0 => {
-                    let limits = unsafe { &mut *(l as *mut MinMax) };
-                    limits.min_track.x = 980 * state.dpi / 96;
-                    limits.min_track.y = 660 * state.dpi / 96;
-                    Some(0)
-                }
-                _ => None,
-            }
-        });
-        if let Some(result) = handled {
-            return result;
-        }
-    }
-
     if msg == CLOSE {
-        let busy = STATE.with(|state| {
-            state
-                .borrow()
+        let busy = STATE.with(|s| {
+            s.borrow()
                 .as_ref()
                 .is_some_and(State::has_any_background_work)
         });
         if busy {
             if confirm_dialog(window, copy::CONFIRM_CLOSE_TITLE, copy::CONFIRM_CLOSE_BUSY) {
-                STATE.with(|state| {
-                    if let Some(st) = state.borrow().as_ref() {
-                        if let Some((flag, _)) = &st.smart_scan_worker {
-                            flag.store(true, Ordering::Relaxed);
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow().as_ref() {
+                        if let Some((f, _)) = &st.smart_scan_worker {
+                            f.store(true, Ordering::Relaxed);
                         }
-                        if let Some((flag, _)) = &st.disk_scan_worker {
-                            flag.store(true, Ordering::Relaxed);
+                        if let Some((f, _)) = &st.disk_scan_worker {
+                            f.store(true, Ordering::Relaxed);
                         }
-                        if let Some((flag, _)) = &st.folder_scan_worker {
-                            flag.store(true, Ordering::Relaxed);
+                        if let Some((f, _)) = &st.folder_scan_worker {
+                            f.store(true, Ordering::Relaxed);
                         }
-                        if let Some((flag, _)) = &st.size_worker {
-                            flag.store(true, Ordering::Relaxed);
+                        if let Some((f, _)) = &st.size_worker {
+                            f.store(true, Ordering::Relaxed);
                         }
-                        if let Some((_, flag, _)) = &st.preview_worker {
-                            flag.store(true, Ordering::Relaxed);
+                        if let Some((_, f, _)) = &st.preview_worker {
+                            f.store(true, Ordering::Relaxed);
                         }
                     }
                 });
@@ -3220,17 +2480,57 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
     }
 
     let handled = STATE.with(|state| {
-        // Native controls can synchronously notify their parent during layout or updates.
-        let Ok(mut state) = state.try_borrow_mut() else {
+        let Ok(mut guard) = state.try_borrow_mut() else {
             return None;
         };
-        let state = state.as_mut()?;
+        let state = guard.as_mut()?;
         match msg {
+            PAINT => state.paint(),
+            MIN_MAX if l != 0 => {
+                let limits = unsafe { &mut *(l as *mut MinMax) };
+                limits.min_track.x = 980 * state.dpi / 96;
+                limits.min_track.y = 660 * state.dpi / 96;
+            }
             SIZE => {
-                state.layout();
-                state.set_motion();
+                state.search_placement = None;
+                state.dll_placement = None;
+                state.ensure_frame_timer();
+                state.invalidate();
             }
             SETTINGS_CHANGED => state.theme_changed(),
+            MOUSEMOVE => {
+                let (x, y) = mouse_xy(l);
+                state.handle_mouse_move(x, y);
+            }
+            MOUSELEAVE => state.handle_mouse_leave(),
+            LBUTTONDOWN => {
+                let (x, y) = mouse_xy(l);
+                state.handle_lbutton_down(x, y);
+            }
+            LBUTTONUP => {
+                let (x, y) = mouse_xy(l);
+                state.handle_lbutton_up(x, y);
+            }
+            LBUTTONDBLCLK => {
+                let (x, y) = mouse_xy(l);
+                state.handle_double_click(x, y);
+            }
+            CAPTURECHANGED => {
+                state.dragging_scroll = None;
+                if state.pressed.take().is_some() {
+                    state.wake_animation();
+                }
+            }
+            MOUSEWHEEL => {
+                let delta = ((w >> 16) as u16) as i16;
+                state.handle_wheel(delta);
+            }
+            SETCURSOR if (l & 0xffff) == 1 => {
+                let show_hand = state.hovered.is_some() || state.dragging_scroll.is_some();
+                set_cursor_hand(show_hand);
+                return Some(1);
+            }
+            KEYDOWN => state.handle_keydown(w),
             TIMER if w == WORK_TIMER => {
                 state.poll_all();
                 state.poll_icons();
@@ -3240,111 +2540,35 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
                 if state.telemetry_tick >= 18 {
                     state.telemetry_tick = 0;
                     state.telemetry = state.telemetry_sampler.sample(&state.drives);
-                    let layout = state.appearance().layout;
-                    unsafe { InvalidateRect(state.window, &layout.footer, 0) };
-                    if state.should_show_hero_cta() {
-                        unsafe { InvalidateRect(state.window, &layout.review, 0) };
-                    }
+                    state.invalidate();
                 }
             }
-            TIMER if w == FRAME_TIMER => state.frame(),
-            TIMER if w == HOVER_TIMER => state.hover(),
+            TIMER if w == FRAME_TIMER => state.on_frame_timer(),
             COMMAND => match (w as u16, (w >> 16) as u16) {
-                (MODE_APPS_ID, BUTTON_CLICKED) => state.switch_mode(Mode::Apps),
-                (MODE_CLEAN_ID, BUTTON_CLICKED) => state.switch_mode(Mode::SmartClean),
-                (MODE_ANALYZER_ID, BUTTON_CLICKED) => state.switch_mode(Mode::DiskAnalyzer),
-                (MODE_REPAIR_ID, BUTTON_CLICKED) => state.switch_mode(Mode::SystemRepair),
-                (HERO_SCAN_ID, BUTTON_CLICKED) => match state.mode {
-                    Mode::SmartClean => state.start_smart_scan(),
-                    Mode::DiskAnalyzer => {
-                        if state.drives.is_empty() {
-                            state.refresh_drives();
-                        }
-                        state.start_disk_scan_selected();
+                (SEARCH_EDIT_ID, EDIT_CHANGED) => {
+                    let txt = state.search_edit.read_text();
+                    if txt != state.search_query {
+                        state.search_query = txt;
+                        state.anim.snap_scroll(0.0);
+                        state.populate_apps();
                     }
-                    Mode::SystemRepair => state.start_repair_scan(),
-                    Mode::Apps => state.start_catalog_scan(),
-                },
-                (ADMIN_ID, BUTTON_CLICKED) => state.restart_as_admin(),
-                (SEARCH_ID, EDIT_CHANGED) => {
-                    state.populate_apps();
-                    state.actions();
                 }
-                (APPS_ID, LIST_CHANGED) => {
-                    state.details();
-                    state.request_preview();
-                    state.motion.reveal();
-                    state.set_motion();
-                    state.actions();
+                (CMD_DLL_ENTER, _) if state.mode == Mode::SystemRepair => {
+                    state.lookup_dll_from_input();
                 }
-                (ALL_ID, BUTTON_CLICKED) => state.filter(Filter::All),
-                (DESKTOP_ID, BUTTON_CLICKED) => state.filter(Filter::Desktop),
-                (STORE_ID, BUTTON_CLICKED) => state.filter(Filter::Store),
-                (CLEAR_ID, BUTTON_CLICKED) => {
-                    state.controls.search.text("");
-                    state.populate_apps();
-                    state.actions();
-                    state.controls.search.focus();
-                }
-                (REFRESH_ID, BUTTON_CLICKED) => state.refresh(),
-                (SORT_APPS_ID, BUTTON_CLICKED) => state.toggle_sort(),
-                (SETTINGS_ID, BUTTON_CLICKED) => state.settings(),
-                (UNINSTALL_ID, BUTTON_CLICKED) => state.uninstall(),
-                (CLEAN_ID, BUTTON_CLICKED) => state.cleanup(),
-                (DONE_ID, BUTTON_CLICKED) => state.finish_review(),
-                (CONFIRM_ID, BUTTON_CLICKED) => state.answer(true),
-                (CANCEL_ID, BUTTON_CLICKED) => state.answer(false),
-                (TOGGLE_LEFTOVER_ID, _) => state.toggle_leftover(usize::try_from(l).ok()),
-                (LEFTOVERS_ID, LIST_DBLCLK) => state.toggle_leftover(None),
-                (CLEAN_CATS_ID, LIST_CHANGED) => state.clean_category_changed(),
-                (CLEAN_LIST_ID, LIST_CHANGED) => state.actions(),
-                (CLEAN_LIST_ID, LIST_DBLCLK) => state.toggle_clean_item(None),
-                (TOGGLE_CLEAN_ID, _) => state.toggle_clean_item(usize::try_from(l).ok()),
-                (CLEAN_SCAN_ID, BUTTON_CLICKED) => state.toggle_or_start_smart_scan(),
-                (CLEAN_RUN_ID, BUTTON_CLICKED) => state.request_smart_clean(),
-                (CLEAN_MODE_ID, BUTTON_CLICKED) => state.toggle_clean_mode(),
-                (CLEAN_SAFE_ID, BUTTON_CLICKED) => state.select_safe_clean_items(),
-                (CLEAN_CLEAR_ID, BUTTON_CLICKED) => state.clear_clean_selection(),
-                (CLEAN_EXPLORE_ID, BUTTON_CLICKED) => state.explore_selected_clean_item(),
-                (CLEAN_TOOL_ID, BUTTON_CLICKED) => state.open_disk_cleanup_tool(),
-                (DISK_DRIVES_ID, LIST_CHANGED) => {
-                    if let Some(idx) = listbox_selected(state.controls.disk_drives) {
-                        state.selected_drive = idx;
-                    }
-                    state.actions();
-                }
-                (DISK_LIST_ID, LIST_CHANGED) => state.disk_selection_changed(),
-                (DISK_LIST_ID, LIST_DBLCLK) | (DISK_ENTER_ID, _) => {
-                    state.analyzer_open_selected();
-                }
-                (DISK_SCAN_ID, BUTTON_CLICKED) => state.toggle_or_start_disk_scan(),
-                (DISK_UP_ID, BUTTON_CLICKED) => state.analyzer_up(),
-                (DISK_OPEN_ID, BUTTON_CLICKED) => state.analyzer_open_selected(),
-                (DISK_FOLDERS_ID, BUTTON_CLICKED) => state.set_analyzer_view(false),
-                (DISK_FILES_ID, BUTTON_CLICKED) => state.set_analyzer_view(true),
-                (DISK_EXPLORE_ID, BUTTON_CLICKED) => state.analyzer_explore_selected(),
-                (DISK_RECYCLE_ID, BUTTON_CLICKED) => state.analyzer_recycle_selected(),
-                (REPAIR_CATS_ID, LIST_CHANGED) => state.repair_category_changed(),
-                (REPAIR_LIST_ID, LIST_CHANGED) => state.actions(),
-                (REPAIR_LIST_ID, LIST_DBLCLK) => state.toggle_repair_item(None),
-                (TOGGLE_REPAIR_ID, _) => state.toggle_repair_item(usize::try_from(l).ok()),
-                (REPAIR_SCAN_ID, BUTTON_CLICKED) => state.start_repair_scan(),
-                (REPAIR_RUN_ID, BUTTON_CLICKED) => state.request_system_repair(),
-                (REPAIR_MISSING_ID, BUTTON_CLICKED) => state.select_missing_repairs(),
-                (REPAIR_EXE_ID, BUTTON_CLICKED) => state.check_exe_dlls(),
-                (REPAIR_FOLDER_ID, BUTTON_CLICKED) => state.start_folder_dll_scan(),
-                (REPAIR_DLL_BTN_ID, BUTTON_CLICKED) => state.lookup_dll_from_input(),
-                (REPAIR_CLEAR_ID, BUTTON_CLICKED) => state.clear_repair_selection(),
-                (REPAIR_SFC_ID, BUTTON_CLICKED) => state.start_sfc_verify(),
-                (SEARCH_SHORTCUT, BUTTON_CLICKED)
-                    if state.mode == Mode::Apps
-                        && state.catalog_worker.is_none()
-                        && state.action_worker.is_none()
-                        && state.review.is_none()
-                        && state.pending.is_none() =>
+                (CMD_SEARCH_SHORTCUT, _)
+                    if state.mode == Mode::Apps && state.review.is_none() =>
                 {
-                    state.controls.search.focus();
-                    state.controls.search.send(0x00b1, 0, -1);
+                    state.search_edit.focus();
+                    state.search_edit.send(0x00b1, 0, -1);
+                }
+                (CMD_REFRESH_SHORTCUT, _) => state.refresh(),
+                (CMD_CANCEL_SHORTCUT, _) => {
+                    if state.pending.is_some() {
+                        state.answer(false);
+                    } else {
+                        set_window_focus(state.window);
+                    }
                 }
                 _ => return None,
             },
@@ -3368,44 +2592,60 @@ fn open() -> io::Result<()> {
     let fonts = Fonts::new(dpi);
     let theme = Theme::system();
     theme.apply_caption(window);
-    let controls = match Controls::new(window, &fonts, &theme, dpi) {
-        Ok(controls) => controls,
-        Err(error) => {
-            unsafe { DestroyWindow(window) };
-            return Err(error);
-        }
-    };
+
+    let search_edit = Control::new(window, "Edit", 0x0080 | TAB, SEARCH_EDIT_ID)?;
+    search_edit.send(FONT, fonts.body as usize, 1);
+    search_edit.send(0x1501, 1, wide(copy::SEARCH).as_ptr() as isize);
+    set_edit_input(search_edit, 0, CMD_CANCEL_SHORTCUT);
+    search_edit.show(false);
+
+    let dll_edit = Control::new(window, "Edit", 0x0080 | TAB, DLL_EDIT_ID)?;
+    dll_edit.send(FONT, fonts.body as usize, 1);
+    dll_edit.send(0x1501, 1, wide(copy::REPAIR_SEARCH_DLL).as_ptr() as isize);
+    set_edit_input(dll_edit, CMD_DLL_ENTER, CMD_CANCEL_SHORTCUT);
+    dll_edit.show(false);
+
     COLORS.with(|slot| {
-        *slot.borrow_mut() = Some(ControlColors::from_state(&controls, &theme));
+        *slot.borrow_mut() = Some(EditColors {
+            search: search_edit.0,
+            dll: dll_edit.0,
+            text: theme.text,
+            field: theme.field,
+            field_brush: theme.field_brush,
+        });
     });
+
     let elevated = storage::is_elevated();
-    controls.admin.text(if elevated {
-        copy::ADMIN_BADGE
-    } else {
-        copy::RESTART_ADMIN
-    });
-    if unsafe { SetTimer(window, WORK_TIMER, 80, null_mut()) } == 0
-        || unsafe { SetTimer(window, HOVER_TIMER, 45, null_mut()) } == 0
-    {
+    if unsafe { SetTimer(window, WORK_TIMER, 80, null_mut()) } == 0 {
         unsafe { DestroyWindow(window) };
         return Err(io::Error::last_os_error());
     }
+
     let (tool_error_tx, tool_error_rx) = mpsc::channel();
     let initial_drives = storage::fixed_drives();
     let mut telemetry_sampler = TelemetrySampler::default();
     let initial_telemetry = telemetry_sampler.sample(&initial_drives);
+
     let state = State {
         window,
         dpi,
-        controls,
         fonts,
         theme,
-        motion: Motion::default(),
-        mode: Mode::Apps,
+        surfaces: Surfaces::default(),
+        anim: Animator::default(),
+        frame: SceneFrame::default(),
+        frame_timer_on: false,
+        search_edit,
+        dll_edit,
+        search_placement: None,
+        dll_placement: None,
+        search_query: String::new(),
+        mode: Mode::SmartClean,
         elevated,
-        filter: Filter::All,
-        hovered: null_mut(),
-        previous_hovered: null_mut(),
+        hovered: None,
+        pressed: None,
+        focused: None,
+        dragging_scroll: None,
         fallback_icons: FallbackIcons::new(icon_size(dpi)),
         apps_status: String::new(),
         clean_status: String::new(),
@@ -3425,30 +2665,33 @@ fn open() -> io::Result<()> {
         icon_worker: None,
         app_sizes: HashMap::new(),
         size_worker: None,
+        app_filter: Filter::All,
         sort_by_size: false,
         filtered: Vec::new(),
+        app_selected: None,
+        app_preview_mode: false,
         preview_app: None,
-        preview_report: None,
         preview_items: Vec::new(),
         preview_loading: false,
         preview_worker: None,
         review: None,
         clean_items: Vec::new(),
         clean_checked: HashSet::new(),
-        clean_category_rows: Vec::new(),
         clean_selected_category: None,
         clean_visible: Vec::new(),
+        clean_selected_row: None,
         clean_scanned: false,
         clean_mode: DeleteMode::RecycleBin,
         drives: initial_drives,
         selected_drive: 0,
         snapshot: None,
         showing_files: false,
+        disk_selected_row: None,
         repair_items: Vec::new(),
         repair_checked: HashSet::new(),
-        repair_category_rows: Vec::new(),
         repair_selected_category: None,
         repair_visible: Vec::new(),
+        repair_selected_row: None,
         repair_scanned: false,
         repair_scanned_count: 0,
         telemetry_sampler,
@@ -3456,37 +2699,41 @@ fn open() -> io::Result<()> {
         telemetry_tick: 0,
         pending: None,
     };
-    STATE.with(|storage| {
-        let mut slot = storage.borrow_mut();
-        *slot = Some(state);
-        if let Some(state) = slot.as_mut() {
-            state.controls.show_mode(Mode::Apps);
-            state.layout();
-            state.render_panel();
-            state.details();
-            state.controls.search_empty.show(false);
-            state.controls.clear.show(false);
-            state.start_catalog_scan();
+
+    STATE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        *guard = Some(state);
+        if let Some(st) = guard.as_mut() {
+            // Silently populate the Apps catalog & sidebar badge while Smart Clean hero shows.
+            st.start_catalog_scan();
+            st.ensure_frame_timer();
+            st.invalidate();
         }
     });
-    redraw_all(window);
-    event_loop(window, SEARCH_SHORTCUT, REFRESH_ID, CANCEL_ID);
-    STATE.with(|storage| {
-        if let Some(state) = storage.borrow_mut().take() {
-            if let Some((flag, _)) = &state.smart_scan_worker {
-                flag.store(true, Ordering::Relaxed);
+
+    event_loop(
+        window,
+        CMD_SEARCH_SHORTCUT,
+        CMD_REFRESH_SHORTCUT,
+        CMD_CANCEL_SHORTCUT,
+    );
+
+    STATE.with(|slot| {
+        if let Some(st) = slot.borrow_mut().take() {
+            if let Some((f, _)) = &st.smart_scan_worker {
+                f.store(true, Ordering::Relaxed);
             }
-            if let Some((flag, _)) = &state.disk_scan_worker {
-                flag.store(true, Ordering::Relaxed);
+            if let Some((f, _)) = &st.disk_scan_worker {
+                f.store(true, Ordering::Relaxed);
             }
-            if let Some((flag, _)) = &state.folder_scan_worker {
-                flag.store(true, Ordering::Relaxed);
+            if let Some((f, _)) = &st.folder_scan_worker {
+                f.store(true, Ordering::Relaxed);
             }
-            if let Some((flag, _)) = &state.size_worker {
-                flag.store(true, Ordering::Relaxed);
+            if let Some((f, _)) = &st.size_worker {
+                f.store(true, Ordering::Relaxed);
             }
-            if let Some((_, flag, _)) = &state.preview_worker {
-                flag.store(true, Ordering::Relaxed);
+            if let Some((_, f, _)) = &st.preview_worker {
+                f.store(true, Ordering::Relaxed);
             }
         }
     });

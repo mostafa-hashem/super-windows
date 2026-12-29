@@ -14,24 +14,24 @@ alwaysApply: true
 | 1 | **`rules.mdc`** (this file) | Master index — project overview, layer map, invariants, priority order, reply format |
 | 2 | **`git-commits.mdc`** | Commit messages — English imperative, focused scopes, zero AI co-author trailers |
 | 3 | **`english-comments-only.mdc`** | English comments, docs, and commits; all UI copy in `src/strings.rs` |
-| 4 | **`super-windows-architecture.mdc`** | Separation of Win32 interop, domain modules, localization, and native UI |
+| 4 | **`super-windows-architecture.mdc`** | Separation of Win32 interop, domain modules, localization, and retained-scene UI |
 | 5 | **`super-windows-safety-and-cleanup.mdc`** | Opt-in leftovers, confirmations, Recycle Bin default, reparse & path protection |
-| 6 | **`super-windows-mandatory-design.mdc`** | Super Mac–inspired obsidian-glass design, GDI+ visuals, orbs, orbital scan animations |
-| 7 | **`super-windows-interaction-ux.mdc`** | Non-blocking tabs, cancellable scans, keyboard navigation, dark ListBox stability, states |
-| 8 | **`super-windows-engineering-quality.mdc`** | Zero-crate discipline, RAII handles, `RefCell` safety, timer power budget, Windows verification |
+| 6 | **`super-windows-mandatory-design.mdc`** | Super Mac floating-sidebar obsidian-glass design, cached sprites, orbital animations |
+| 7 | **`super-windows-interaction-ux.mdc`** | Non-blocking tabs, jitter-free hover, smooth wheel scroll, keyboard parity, states |
+| 8 | **`super-windows-engineering-quality.mdc`** | Zero-crate discipline, RAII handles, `AlphaBlend` PARGB invariants, Windows verification |
 
 ---
 
 ## Project Overview
 
 - **Product:** **Super Windows** — native zero-dependency Rust utility for Windows 10 and 11 (x64).
-- **Modes:** **Apps** (uninstaller + opt-in leftover cleanup), **Smart Clean** (system, GPU, app, dev, project build, and duplicate archive cleanup), **Disk Analyzer** (parallel fixed-drive usage explorer), and **System Repair** (missing runtimes, DirectX, DLL checks, and official SFC verification).
+- **Modes:** **Smart Clean** (default hero landing), **Apps** (uninstaller + opt-in leftover cleanup), **Disk Analyzer** (parallel fixed-drive usage explorer), and **System Repair** (missing runtimes, DirectX, DLL checks, and official SFC verification).
 - **Core Invariants:**
   1. **Zero third-party Rust crates:** Build exclusively with `std` and Windows system libraries (`user32`, `gdi32`, `gdiplus`, `msimg32`, `dwmapi`, `uxtheme`, `comctl32`, `comdlg32`, `shell32`, `advapi32`, `kernel32`).
   2. **Safety-first destructive flows:** Vendor uninstall and leftover cleanup confirm separately; Recycle Bin is the default delete mode; scanning and cleanup never traverse junctions, symlinks, or reparse points; protected Windows paths are blocked.
-  3. **UI thread stays responsive:** All filesystem walks, Registry scans, uninstalls, repairs, and cleanups run off the UI thread. Tab switching stays available during scans.
+  3. **Locked 60fps retained-scene UI:** Unified persistent `Backbuffer`, cached nebula `BackdropCache`, and premultiplied ARGB `OrbCache` sprites. Only 2 native `Edit` controls exist (Apps search and DLL lookup). Never use `BS_OWNERDRAW` button fleets or bouncing bottom progress bars.
   4. **Localized UI & English code:** User-facing strings live exclusively in `src/strings.rs`; developer comments, docs, and commit messages are in English.
-  5. **Honest accessibility & power behavior:** High-Contrast mode uses Windows system colors; motion follows `SPI_GETCLIENTAREAANIMATION`; animation timers pause when minimized or idle.
+  5. **Honest accessibility & power behavior:** High-Contrast mode uses Windows system colors; motion follows `SPI_GETCLIENTAREAANIMATION`; animation timers pause when minimized or settled.
 
 ---
 
@@ -43,7 +43,7 @@ alwaysApply: true
 | Win32 Interop | `src/win/` | `icons`, `process`, `registry`, `shell`, `storage` (including live telemetry) |
 | Domain Logic | `src/inventory.rs`, `src/cleaner.rs`, `src/cleanup.rs`, `src/analyzer.rs`, `src/repair.rs`, `src/app_icons.rs` | Catalog, cleanup policies, leftover detection, disk analysis, repair checks |
 | Localization | `src/strings.rs` | All user-facing labels, status messages, warnings, and scan stage text |
-| Native UI | `src/ui/` | `mod.rs` (state & message loop), `view.rs` (layout & drawing), `glass.rs` (theme, canvas, motion), `gdiplus.rs` (anti-aliased GDI+ shapes & orbital animations), `native.rs` (HWND wrappers & subclasses) |
+| Native UI | `src/ui/` | `mod.rs` (state & input loop), `view.rs` (retained scene & hit-testing), `surface.rs` (`Backbuffer`, `Sprite`, `BackdropCache`, `OrbCache`), `glass.rs` (theme, `ClipGuard`, `dt` `Animator`), `gdiplus.rs` (anti-aliased GDI+ & bitmap context), `native.rs` (window, mouse tracking & `Edit` subclass) |
 | Assets | `assets/` | App icon, PNG, RC resource script, and PowerShell logo generator |
 
 ---
@@ -52,7 +52,7 @@ alwaysApply: true
 
 1. **`super-windows-safety-and-cleanup.mdc`** wins for user data protection, reparse points, confirmations, Recycle Bin defaults, backups, and repair trust boundaries.
 2. **`super-windows-architecture.mdc`** and **`super-windows-engineering-quality.mdc`** win for module separation, `unsafe` invariants, zero third-party dependencies, RAII handle safety, and Windows verification.
-3. **`super-windows-mandatory-design.mdc`** and **`super-windows-interaction-ux.mdc`** win for obsidian-glass tokens, GDI+ animations, keyboard parity, High-Contrast, and reduced motion.
+3. **`super-windows-mandatory-design.mdc`** and **`super-windows-interaction-ux.mdc`** win for obsidian-glass tokens, cached sprite rendering, jitter-free animations, keyboard parity, High-Contrast, and reduced motion.
 4. **`english-comments-only.mdc`** and **`git-commits.mdc`** govern language and commit hygiene.
 
 ---

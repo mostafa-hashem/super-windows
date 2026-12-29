@@ -1,5 +1,5 @@
 ---
-description: Engineering quality, zero-dependency policy, performance, and Windows build verification for Super Windows
+description: Engineering quality, zero-dependency policy, PARGB/AlphaBlend invariants, and Windows verification
 alwaysApply: true
 ---
 
@@ -8,9 +8,10 @@ alwaysApply: true
 ## Zero dependencies & native craftsmanship
 
 - Keep `Cargo.toml` free of third-party crates. Prefer concise standard-library code and documented Windows system APIs.
-- Keep every `gdiplus::Session`, `Brush`, `Pen`, `Path`, `Graphics`, `Theme` GDI brush, `Fonts`, and Win32 handle strictly RAII-managed. Keep `gdiplus::Session` alive past `STATE` and `COLORS` teardown.
-- Guard `STATE` borrows carefully in `window_procedure`: read-only paint/geometry messages (`WM_PAINT`, `WM_DRAWITEM`, `WM_MINMAXINFO`) use `try_borrow()`; `WM_CTLCOLOR*` uses dedicated `COLORS`; async invalidation uses `RedrawWindow` without synchronous re-entrancy.
-- Do not let animation timers waste CPU: pause `FRAME_TIMER` immediately when the window is minimized (`IsIconic`), when `motion_enabled` is false, or when showing a static populated list with no active scan, reveal, mode switch, or hover.
+- Keep every `gdiplus::Session`, `BitmapGraphics`, `Backbuffer`, `Sprite`, `BackdropCache`, `OrbCache`, `ClipGuard`, `Theme` GDI brush, and `Fonts` strictly RAII-managed. Keep `gdiplus::Session` alive past `STATE` and `COLORS` teardown.
+- `Sprite::new_pargb` must use a top-down 32-bit DIB (`bi_height = -h`, `bi_bit_count = 32`) paired with `PIXEL_FORMAT_32BPP_PARGB` (`0x000E200B`) so `AlphaBlend(..., AC_SRC_ALPHA)` receives valid premultiplied BGRA pixels.
+- Pause `FRAME_TIMER` immediately when the window is minimized (`IsIconic`), when `motion_enabled` is false, or when no continuous animation (hero orb, orbital scan, busy action) or `Animator` spring/hover/scroll is active.
+- Guard `STATE` borrows safely in `window_procedure`: use `try_borrow_mut()` and keep `WM_CTLCOLOREDIT` on dedicated `COLORS` storage.
 - Avoid `clippy::too_many_arguments` warnings by grouping drawing style parameters into small structs.
 - Never silently swallow unexpected I/O errors; propagate typed errors or show user-visible recovery text from `src/strings.rs`.
 
@@ -31,4 +32,4 @@ Run ignored destructive integration tests only with disposable synthetic fixture
 cargo test -- --ignored
 ```
 
-When editing from a non-Windows machine without Rust/MSVC installed, perform a static audit of Rust 2024 syntax, FFI signatures, struct layouts, `COLORREF`/`ARGB` conversions, brace balance, and borrow lifetimes — and explicitly note that Windows compilation/tests remain pending on the Windows machine.
+When editing from a non-Windows machine without Rust/MSVC installed, perform a static audit of Rust 2024 syntax, FFI signatures, struct layouts, `COLORREF`/`ARGB`/`PARGB` conversions, brace balance, and borrow lifetimes — and explicitly note that Windows compilation/tests remain pending on the Windows machine.

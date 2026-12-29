@@ -1,14 +1,16 @@
 ---
-description: Interaction, keyboard navigation, background scanning, and UI state rules for Super Windows
+description: Interaction, jitter-free mouse tracking, smooth scrolling, keyboard navigation, and states
 globs: src/ui/**
 alwaysApply: false
 ---
 
 # Super Windows — Interaction & UX
 
-- Keep destructive operations and scans off the UI thread. Prevent duplicate actions across buttons, shortcuts, and list double-clicks while an action or confirmation is active.
-- Keep mode tabs interactive during background scans so users can switch views without waiting. Keep scan buttons active as **Cancel scan** during cancellable scans.
-- Maintain full keyboard navigation with native Win32 controls: `Tab` / `Shift+Tab`, `Ctrl+F` (Apps search), `F5` (refresh active mode), `Esc` (cancel confirmation), `Space` (toggle checkbox row), and `Enter` (drill down in Disk Analyzer). Restore focus logically after closing confirmations or reviews.
-- Keep native `ListBox` controls subclassed with explicit dark `WM_ERASEBKGND` fills and `WM_CTLCOLOR*` handlers backed by dedicated `COLORS` storage so scrolling or resizing never flashes white.
-- Cover every state cleanly: initial ready-to-scan (with floating orb, live telemetry rings, and circular Scan CTA), active scanning (orbital scanner + stage checklist), populated list, empty/filtered-empty, healthy/no-issues, confirmation, locked/admin-required, and recoverable error.
+- Keep destructive operations and scans off the UI thread. Prevent duplicate actions while an action or confirmation is active.
+- Keep sidebar mode navigation interactive during background scans so users can switch views without waiting. Keep **Cancel scan** available during cancellable scans.
+- Use event-driven Win32 mouse tracking (`WM_MOUSEMOVE` + `TrackMouseEvent(TME_LEAVE)` + `WM_MOUSELEAVE` + `WM_SETCURSOR` `IDC_HAND` + `SetCapture`/`ReleaseCapture`) instead of polling timers.
+- Provide smooth inertial wheel scrolling (`WM_MOUSEWHEEL` -> `scroll_target`), clipped virtual row rendering (`ClipGuard`), and a slim draggable scrollbar thumb.
+- Support keyboard navigation cleanly: `Up`/`Down` list selection (auto-scrolling into view), `PageUp`/`PageDown`/`Home`/`End`, `Space` (toggle checkbox), `Enter` (confirm / Hero Scan / drill into folder), `Ctrl+F` (Apps search), `F5` (rescan/refresh), and `Esc` (cancel confirmation or unfocus search).
+- Only use native `Edit` controls for text input (Apps search and DLL lookup), hosted inside frosted capsule frames and synced only when their visibility or bounds change (`WS_CLIPCHILDREN`).
+- Cover every state cleanly: hero landing (floating orb, headline, feature pills, live telemetry rings or drive pills, glowing circular Scan/Map CTA), orbital scanning stage, results workspace, empty/filtered-empty, healthy/no-issues, inline frosted coral confirmation bar, calm inline busy spinner, and error recovery dialogs.
 - Keep scan stage progression honest: never display 100% completion until the background worker actually returns results.

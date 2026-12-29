@@ -1,5 +1,5 @@
 ---
-description: Super Mac–inspired obsidian-glass design system, GDI+ rendering, and scan animations for Super Windows
+description: Super Mac floating-sidebar obsidian-glass design system, cached sprites, and animations
 globs: src/ui/**
 alwaysApply: false
 ---
@@ -8,26 +8,24 @@ alwaysApply: false
 
 ## Visual identity
 
-- Use the obsidian-velvet dark theme in `src/ui/glass.rs` with frosted-glass rounded cards, crisp 1px glass rims, subtle top specular highlights, and radial ambient nebula glows.
-- Keep all palette literals inside `Theme::system()` and `Theme::mode_accents()` — never scatter raw RGB values across drawing routines.
-- Per-mode accent pairs crossfade smoothly (`320ms` ease-out cubic) on mode switches:
+- Mirror Super Mac's **floating left frosted-glass sidebar (`232px`) + open ambient nebula right canvas** layout — never box the right canvas inside heavy nested wireframes.
+- Keep all palette literals inside `Theme::system()` and `Theme::mode_accents()` in `src/ui/glass.rs`.
+- Per-mode accent pairs crossfade cleanly (`300ms` ease-out cubic via `BackdropCache` `AlphaBlend`):
+  - **Smart Clean:** Cosmic Purple -> Magenta
   - **Apps:** Royal Indigo -> Violet
-  - **Smart Clean:** Cosmic Purple -> Magenta (emerald badges for safe/done)
   - **Disk Analyzer:** Space Lens Cyan -> Orchid
   - **System Repair:** Protection Sky -> Emerald
 
-## Signature graphics & animations (`src/ui/gdiplus.rs`)
+## Performance & animation engine
 
-- Render anti-aliased shapes via Windows built-in `gdiplus.dll` (zero external crates). Always drop `gdiplus::Graphics` before issuing GDI `DrawTextW` calls on the same `HDC`.
-- Always pass `WRAP_TILE_FLIP_XY` to `GdipCreateLineBrush` and guard against identical start/end points.
-- Convert Win32 `COLORREF` (`0x00BBGGRR`) to GDI+ `ARGB` (`0xAARRGGBB`) through `gdiplus::argb()`.
-- **Floating Hero Orb:** Translucent glass sphere with breathing halo, top-left white specular crescent, bottom-right bounce rim, and mode-specific center emblem (sparkle, layered glass tiles, concentric arcs, or shield with checkmark).
-- **Orbital Dual-Ring Scan Animation:** Shown during active mode scans — two staggered expanding radar ripples, translucent track ring, clockwise gradient comet arc (`118°`) with bloom pass and bright white comet head, counter-clockwise inner accent arc (`58°`), and right-side stacked scan stage checklist cards (completed emerald check, active 8-spoke spinner, pending dotted circle).
-- **Idle Ready Stage:** Floating orb, mode eyebrow, title/subtitle, 3 live Disk/Memory/CPU circular ring cards, and a glowing circular native owner-drawn `HERO_SCAN_ID` button (`Scan` / `Map`).
-- **Live Footer Telemetry:** Always show compact Disk / Memory / CPU percentage bars on the right side of the footer when window width allows.
+- Composite every frame through ONE persistent `Backbuffer` (`src/ui/surface.rs`), zero per-frame bitmap allocations, zero `BS_OWNERDRAW` button HWNDs, and zero bottom bouncing progress bar.
+- Pre-render heavy radial nebula + sidebar glass in `BackdropCache`, and pre-render all 3D glass orbs in `OrbCache` (`PixelFormat32bppPARGB` top-down DIBs via `AlphaBlend` + `AC_SRC_ALPHA`).
+- Drive every hover fade, press state, sliding sidebar active pill, mode crossfade, view reveal, and inertial mouse-wheel scroll via real frame-delta `dt` exponential smoothing in `Animator`. Never shift button text coordinates on hover.
+- **No bottom bouncing progress bar.** Express scanning via the open-canvas **Orbital Dual-Ring Scanner** + stacked frosted stage checklist cards (completed emerald check, active 8-spoke spinner, pending dotted circle), and blocking actions via a calm inline 8-spoke spinner inside the bottom action bar.
+- Draw primary pill buttons and the glowing circular `Scan`/`Map` CTA directly on the open backbuffer so their radial bloom halos never clip against tight HWND borders.
 
 ## Accessibility & DPI
 
-- Scale every coordinate, font, radius, and padding through `Layout::s()` using the system DPI. Ensure zero clipping or overlap at minimum window size (`980x660` logical px).
+- Scale every coordinate, font, radius, and padding via DPI helpers. Ensure zero clipping or overlap down to `980x660` logical px.
 - In Windows High-Contrast mode (`theme.contrast`), use `GetSysColor` tokens, disable decorative glows/gradients, and disable motion.
-- Honor `SPI_GETCLIENTAREAANIMATION` (`theme.motion_enabled`) for all animation timers and transitions.
+- Honor `SPI_GETCLIENTAREAANIMATION` (`theme.motion_enabled`) for all animations and timers.
