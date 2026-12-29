@@ -67,8 +67,27 @@ pub struct Catalog {
 }
 
 pub fn catalog() -> Catalog {
+    catalog_with_progress(None)
+}
+
+pub fn catalog_with_progress(progress: Option<&crate::win::ScanProgress>) -> Catalog {
+    crate::win::set_current_thread_below_normal();
+    if let Some(p) = progress {
+        p.mark_active(0);
+        p.set_detail("Reading desktop uninstall registry…");
+    }
     let classic = classic_apps();
+    if let Some(p) = progress {
+        p.mark_done(0);
+        p.mark_active(1);
+        p.set_detail("Querying Microsoft Store packages…");
+    }
     let packaged = package_apps();
+    if let Some(p) = progress {
+        p.mark_done(1);
+        p.mark_active(2);
+        p.set_detail("Organizing app catalog…");
+    }
     let (mut apps, classic_error) = match classic {
         Ok(apps) => (apps, None),
         Err(error) => (Vec::new(), Some(error)),
@@ -82,6 +101,9 @@ pub fn catalog() -> Catalog {
     };
     hide_companion_packages(&mut apps);
     apps.sort_by_cached_key(|app| app.name.to_lowercase());
+    if let Some(p) = progress {
+        p.mark_done(2);
+    }
     Catalog {
         apps,
         classic_error,

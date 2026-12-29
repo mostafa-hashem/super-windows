@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use super::gdiplus::{self, GlowStyle, Graphics, ScannerStyle};
+use super::gdiplus::{self, GlowStyle, Graphics, LiquidGlassStyle, ScannerStyle};
 use super::glass::{self, Animator, Canvas, ClipGuard, Color, Rect, Theme, mix};
 use super::native::{font_with_face, has_font_family};
 use super::surface::{self, Backbuffer, BackdropCache, GlowBlit, OrbCache, TelemetryRingCache};
@@ -12,7 +12,7 @@ use crate::inventory::{App, Identity, Uninstaller};
 use crate::repair::{RepairAction, RepairCategory, RepairItem, RepairStatus};
 use crate::strings as copy;
 use crate::win::storage::{DriveInfo, SystemTelemetry};
-use crate::win::{Handle, icons};
+use crate::win::{Handle, ScanProgressSnapshot, icons};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -295,6 +295,7 @@ pub struct ViewData<'a> {
     pub status: &'a str,
     pub action_busy: bool,
     pub scanning: bool,
+    pub scan_progress: Option<ScanProgressSnapshot>,
     pub can_cancel_scan: bool,
     pub sfc_running: bool,
     pub focused: Option<HitId>,
@@ -450,6 +451,16 @@ enum BtnIcon {
     ChevronUp,
     Shield,
     Gear,
+    DotEmerald,
+    DotCoral,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiquidTone {
+    Clear,
+    Emerald,
+    Coral,
+    Accent,
 }
 
 #[derive(Clone, Copy)]
@@ -458,9 +469,27 @@ struct PillOpts<'a> {
     rect: Rect,
     label: &'a str,
     icon: BtnIcon,
+    tone: LiquidTone,
     active: bool,
     enabled: bool,
     danger: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DockBtn<'a> {
+    id: HitId,
+    label: &'a str,
+    icon: BtnIcon,
+    tone: LiquidTone,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct HeaderBtn<'a> {
+    id: HitId,
+    label: &'a str,
+    icon: BtnIcon,
+    enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -872,26 +901,32 @@ fn paint_sidebar(ctx: &RenderCtx<'_>, frame: &mut SceneFrame) {
     let half_w = (mon_rect.width() - util_gap) / 2;
     let admin_rect = Rect::new(mon_rect.left, util_y, half_w, s(32));
     let set_rect = Rect::new(admin_rect.right + util_gap, util_y, half_w, s(32));
-    draw_glass_pill(
+    draw_liquid_glass_button(
         ctx,
         PillOpts {
             id: HitId::Admin,
             rect: admin_rect,
             label: copy::ADMIN_BADGE,
             icon: BtnIcon::Shield,
+            tone: if ctx.data.elevated {
+                LiquidTone::Emerald
+            } else {
+                LiquidTone::Clear
+            },
             active: ctx.data.elevated,
             enabled: can_switch && !ctx.data.elevated,
             danger: false,
         },
         frame,
     );
-    draw_glass_pill(
+    draw_liquid_glass_button(
         ctx,
         PillOpts {
             id: HitId::Settings,
             rect: set_rect,
             label: copy::SIDEBAR_SETTINGS,
             icon: BtnIcon::Gear,
+            tone: LiquidTone::Clear,
             active: false,
             enabled: true,
             danger: false,
@@ -1549,8 +1584,36 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             Mode::SystemRepair => (copy::SCAN_HEADER_REPAIR, &copy::REPAIR_SCAN_STAGES),
         }
     };
-    let active_stage = ((scan_elapsed / 1.45) as usize).min(stages.len().saturating_sub(1));
-    let active_sub = stages.get(active_stage).map_or("", |(_, sub)| *sub);
+    let snap = if ctx.data.sfc_running {
+        None
+    } else {
+        ctx.data.scan_progress.as_ref()
+    };
+    let fallback_active = snap
+        .and_then(|sp| (0..stages.len()).find(|&i| sp.done_mask & (1 << i) == 0))
+        .unwrap_or(0);
+    let active_sub_owned: String = if let Some(sp) = snap {
+        let base = sp
+            .detail
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| stages.get(fallback_active).map_or("", |(_, sub)| *sub));
+        if sp.items_found > 0 {
+            format!(
+                "{base}  •  {} item(s) ({})",
+                sp.items_found,
+                copy::format_bytes(sp.bytes_found)
+            )
+        } else if sp.bytes_found > 0 {
+            format!("{base}  •  {}", copy::format_bytes(sp.bytes_found))
+        } else {
+            base.to_owned()
+        }
+    } else if ctx.data.sfc_running {
+        copy::SFC_RUNNING.to_owned()
+    } else {
+        stages.first().map_or("", |(_, sub)| *sub).to_owned()
+    };
 
     let mid_y = area.top + area.height() / 2 - s(8);
     let outer_r = (area.height() as f32 * 0.27)
@@ -1663,58 +1726,63 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
         t.text,
         false,
     );
-    ctx.gdi().text(
+    ctx.gdi().path_text(
         Rect::new(col_x, start_y + s(42), col_w, s(20)),
-        active_sub,
+        &active_sub_owned,
         ctx.fonts.body,
         t.muted,
-        false,
     );
 
     let cards_top = start_y + s(72);
     for (idx, (stage_title, _)) in stages.iter().enumerate() {
         let y = cards_top + idx as i32 * (card_h + card_gap);
         let card = Rect::new(col_x, y, col_w, card_h);
-        let done = idx < active_stage;
-        let active = idx == active_stage;
+        let (done, active) = if let Some(sp) = snap {
+            let bit = 1_u32 << idx;
+            let is_done = (sp.done_mask & bit) != 0;
+            let is_active = !is_done && (sp.active_mask & bit) != 0;
+            (is_done, is_active)
+        } else {
+            (false, idx == 0)
+        };
         if !t.contrast
             && let Some(g) = ctx.gfx()
         {
             let (top_c, bot_c, rim_c, hi) = if active {
                 (
-                    gdiplus::argb(238, mix(t.raised, ctx.accent_a, 0.24)),
-                    gdiplus::argb(228, mix(t.surface, ctx.accent_b, 0.16)),
-                    gdiplus::argb(225, mix(t.border, ctx.accent_a, 0.70)),
-                    58_u8,
+                    gdiplus::argb(232, mix(t.raised, ctx.accent_a, 0.22)),
+                    gdiplus::argb(222, mix(t.surface, ctx.accent_b, 0.14)),
+                    gdiplus::argb(205, mix(t.border, ctx.accent_a, 0.65)),
+                    52_u8,
                 )
             } else if done {
                 (
-                    gdiplus::argb(202, mix(t.surface, t.raised, 0.36)),
-                    gdiplus::argb(200, mix(t.surface, t.field, 0.15)),
-                    gdiplus::argb(145, mix(t.border, t.success, 0.42)),
-                    28_u8,
+                    gdiplus::argb(198, mix(t.surface, t.raised, 0.34)),
+                    gdiplus::argb(196, mix(t.surface, t.field, 0.15)),
+                    gdiplus::argb(138, mix(t.border, t.success, 0.42)),
+                    26_u8,
                 )
             } else {
                 (
-                    gdiplus::argb(140, t.field),
-                    gdiplus::argb(140, t.field),
-                    gdiplus::argb(88, t.border),
-                    12_u8,
+                    gdiplus::argb(136, t.field),
+                    gdiplus::argb(136, t.field),
+                    gdiplus::white_argb(18),
+                    10_u8,
                 )
             };
-            g.glass_card(card, s(13) as f32, top_c, bot_c, rim_c, hi);
-            // Animated shimmering progress highlight bar along bottom edge of active card.
+            g.glass_card(card, s(14) as f32, top_c, bot_c, rim_c, hi);
+            // Smooth oscillating comet shimmer bar along bottom edge of every active stage card.
             if active && t.motion_enabled {
-                let sweep = (scan_elapsed * 0.9).fract();
-                let seg_w = (card.width() as f32 * 0.36).round() as i32;
-                let max_x = (card.width() - s(16) - seg_w).max(0);
-                let sx = card.left + s(8) + (max_x as f32 * sweep).round() as i32;
+                let wave = 0.5 + 0.5 * (scan_elapsed * 2.4 + idx as f32 * 0.7).sin();
+                let seg_w = (card.width() as f32 * 0.34).round() as i32;
+                let max_x = (card.width() - s(24) - seg_w).max(0);
+                let sx = card.left + s(12) + (max_x as f32 * wave).round() as i32;
                 let bar = Rect::new(sx, card.bottom - s(3), seg_w, s(2).max(2));
                 g.fill_round_rect_gradient(
                     bar,
                     1.0,
-                    gdiplus::argb(0, ctx.accent_a),
-                    gdiplus::argb(230, ctx.accent_b),
+                    gdiplus::argb(20, ctx.accent_a),
+                    gdiplus::argb(235, ctx.accent_b),
                     false,
                 );
             }
@@ -1727,13 +1795,13 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             } else {
                 t.muted
             };
-            let dot_alpha = if active || done { 245 } else { 112 };
+            let dot_alpha = if active || done { 245 } else { 105 };
             g.fill_circle(dot_x, dot_y, s(5) as f32, gdiplus::argb(dot_alpha, dot_c));
             let bx = (card.right - s(24)) as f32;
             if done {
                 g.draw_check_badge(bx, dot_y, s(9) as f32, t.success, t.background);
             } else if active {
-                let phase = (scan_elapsed * 1.25).fract();
+                let phase = (scan_elapsed * 1.25 + idx as f32 * 0.17).fract();
                 g.draw_activity_spinner(bx, dot_y, s(8) as f32, phase, t.text);
             } else {
                 g.draw_dotted_circle(bx, dot_y, s(8) as f32, gdiplus::white_argb(65));
@@ -1741,7 +1809,7 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
         } else {
             ctx.gdi().glass(
                 card,
-                s(13),
+                s(14),
                 if active { t.accent } else { t.border },
                 t.raised,
                 t.surface,
@@ -1761,14 +1829,15 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     }
 
     if ctx.data.can_cancel_scan {
-        let cancel_r = Rect::new(col_x, cards_top + list_h + s(18), s(124), s(36));
-        draw_glass_pill(
+        let cancel_r = Rect::new(col_x, cards_top + list_h + s(18), s(128), s(36));
+        draw_liquid_glass_button(
             ctx,
             PillOpts {
                 id: HitId::CancelScan,
                 rect: cancel_r,
                 label: copy::CANCEL_SCAN,
                 icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
                 active: false,
                 enabled: true,
                 danger: false,
@@ -1778,7 +1847,14 @@ fn paint_scanning_stage(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     }
 }
 
-fn paint_workspace_header(ctx: &RenderCtx<'_>, area: Rect, title: &str, subtitle: &str) {
+fn paint_workspace_header(
+    ctx: &RenderCtx<'_>,
+    area: Rect,
+    title: &str,
+    subtitle: &str,
+    actions: &[HeaderBtn<'_>],
+    frame: &mut SceneFrame,
+) {
     let s = |v| ctx.s(v);
     if !ctx.theme.contrast {
         ctx.orbs.draw_header(
@@ -1788,8 +1864,34 @@ fn paint_workspace_header(ctx: &RenderCtx<'_>, area: Rect, title: &str, subtitle
             area.top + s(28),
         );
     }
+    let mut right_edge = area.right;
+    if !ctx.data.action_busy && ctx.data.confirm.is_none() {
+        let btn_h = s(34);
+        let btn_y = area.top + s(11);
+        for act in actions.iter().rev() {
+            let icon_pad = if act.icon == BtnIcon::None { 0 } else { s(16) };
+            let w =
+                (s(28) + icon_pad + act.label.chars().count() as i32 * s(6)).clamp(s(76), s(124));
+            let r = Rect::new(right_edge - w, btn_y, w, btn_h);
+            draw_liquid_glass_button(
+                ctx,
+                PillOpts {
+                    id: act.id,
+                    rect: r,
+                    label: act.label,
+                    icon: act.icon,
+                    tone: LiquidTone::Clear,
+                    active: false,
+                    enabled: act.enabled,
+                    danger: false,
+                },
+                frame,
+            );
+            right_edge = r.left - s(8);
+        }
+    }
     let tx = area.left + s(64);
-    let tw = (area.width() - s(72)).max(s(120));
+    let tw = (right_edge - tx - s(10)).max(s(120));
     let title_r = Rect::new(tx, area.top + s(3), tw, s(32));
     ctx.gdi()
         .text(title_r, title, ctx.fonts.title, ctx.theme.text, false);
@@ -1815,7 +1917,27 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
         d.clean_items.len(),
         d.clean_mode,
     );
-    paint_workspace_header(ctx, area, &title, &sub);
+    paint_workspace_header(
+        ctx,
+        area,
+        &title,
+        &sub,
+        &[
+            HeaderBtn {
+                id: HitId::CleanDiskTool,
+                label: copy::DISK_CLEANUP,
+                icon: BtnIcon::None,
+                enabled: true,
+            },
+            HeaderBtn {
+                id: HitId::Rescan,
+                label: copy::RESCAN,
+                icon: BtnIcon::Refresh,
+                enabled: true,
+            },
+        ],
+        frame,
+    );
 
     // Unified recessed segmented control sourced from domain CleanCategory::ALL.
     let bar_y = area.top + s(66);
@@ -1869,7 +1991,17 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
         });
     }
 
-    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
+    let action_rect = Rect::new(area.left, area.bottom - s(58), area.width(), s(56));
+    let mode_icon = if d.clean_mode == DeleteMode::Permanent {
+        BtnIcon::DotCoral
+    } else {
+        BtnIcon::DotEmerald
+    };
+    let mode_tone = if d.clean_mode == DeleteMode::Permanent {
+        LiquidTone::Coral
+    } else {
+        LiquidTone::Clear
+    };
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -1879,31 +2011,36 @@ fn paint_clean_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame
             primary_danger: d.clean_mode == DeleteMode::Permanent,
         },
         &[
-            (
-                HitId::CleanSelectSafe,
-                copy::SELECT_SAFE,
-                !d.clean_visible.is_empty(),
-                false,
-            ),
-            (
-                HitId::CleanClearSel,
-                copy::CLEAR_SELECTION,
-                !d.clean_checked.is_empty(),
-                false,
-            ),
-            (
-                HitId::CleanModeToggle,
-                copy::delete_mode_short(d.clean_mode),
-                true,
-                d.clean_mode == DeleteMode::Permanent,
-            ),
-            (HitId::CleanDiskTool, copy::DISK_CLEANUP, true, false),
-            (
-                HitId::CleanExplore,
-                copy::SHOW_IN_EXPLORER,
-                d.clean_selected_row.is_some(),
-                false,
-            ),
+            DockBtn {
+                id: HitId::CleanSelectSafe,
+                label: copy::SELECT_SAFE,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: !d.clean_visible.is_empty(),
+            },
+            DockBtn {
+                id: HitId::CleanClearSel,
+                label: copy::CLEAR_SELECTION,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: !d.clean_checked.is_empty(),
+            },
+        ],
+        &[
+            DockBtn {
+                id: HitId::CleanModeToggle,
+                label: copy::delete_mode_short(d.clean_mode),
+                icon: mode_icon,
+                tone: mode_tone,
+                enabled: true,
+            },
+            DockBtn {
+                id: HitId::CleanExplore,
+                label: copy::SHOW_IN_EXPLORER,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: d.clean_selected_row.is_some(),
+            },
         ],
         frame,
     );
@@ -1930,7 +2067,17 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     } else {
         copy::apps_header_sub(selected_app, size_rep)
     };
-    paint_workspace_header(ctx, area, &title, &sub);
+    let header_btns: &[HeaderBtn<'_>] = if d.app_reviewing {
+        &[]
+    } else {
+        &[HeaderBtn {
+            id: HitId::Rescan,
+            label: copy::REFRESH,
+            icon: BtnIcon::Refresh,
+            enabled: true,
+        }]
+    };
+    paint_workspace_header(ctx, area, &title, &sub, header_btns, frame);
 
     // Unified filter segmented control + Sort button + Spotlight-style Search box.
     let bar_y = area.top + s(66);
@@ -1961,7 +2108,7 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
         let seg_end = paint_segmented_bar(ctx, area.left, bar_y, s(320), &segs, frame);
         let sort_x = seg_end + s(10);
         let sort_w = s(92);
-        draw_glass_pill(
+        draw_liquid_glass_button(
             ctx,
             PillOpts {
                 id: HitId::AppSort,
@@ -1972,6 +2119,11 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
                     copy::SORT_NAME
                 },
                 icon: BtnIcon::None,
+                tone: if d.app_sort_size {
+                    LiquidTone::Accent
+                } else {
+                    LiquidTone::Clear
+                },
                 active: d.app_sort_size,
                 enabled,
                 danger: false,
@@ -2027,7 +2179,7 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
                 );
             });
         }
-        let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
+        let action_rect = Rect::new(area.left, area.bottom - s(58), area.width(), s(56));
         paint_action_bar(
             ctx,
             ActionBarOpts {
@@ -2036,7 +2188,14 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
                 primary_enabled: !d.app_review_checked.is_empty(),
                 primary_danger: true,
             },
-            &[(HitId::AppFinishReview, copy::DONE, true, false)],
+            &[DockBtn {
+                id: HitId::AppFinishReview,
+                label: copy::DONE,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: true,
+            }],
+            &[],
             frame,
         );
         return;
@@ -2099,7 +2258,7 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
     } else {
         copy::PREVIEW_TOGGLE
     };
-    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
+    let action_rect = Rect::new(area.left, area.bottom - s(58), area.width(), s(56));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -2108,12 +2267,14 @@ fn paint_apps_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             primary_enabled: selected_app.is_some(),
             primary_danger: true,
         },
-        &[(
-            HitId::AppTogglePreview,
-            toggle_lbl,
-            selected_app.is_some(),
-            false,
-        )],
+        &[DockBtn {
+            id: HitId::AppTogglePreview,
+            label: toggle_lbl,
+            icon: BtnIcon::None,
+            tone: LiquidTone::Clear,
+            enabled: selected_app.is_some(),
+        }],
+        &[],
         frame,
     );
 }
@@ -2140,17 +2301,25 @@ fn paint_disk_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
         area,
         &snap.root.to_string_lossy(),
         &copy::analyzer_details(snap.total_bytes, free, rows.len(), d.showing_files),
+        &[HeaderBtn {
+            id: HitId::Rescan,
+            label: copy::RESCAN,
+            icon: BtnIcon::Refresh,
+            enabled: true,
+        }],
+        frame,
     );
 
     let bar_y = area.top + s(66);
     let enabled = !d.action_busy && d.confirm.is_none();
-    draw_glass_pill(
+    draw_liquid_glass_button(
         ctx,
         PillOpts {
             id: HitId::DiskUp,
             rect: Rect::new(area.left, bar_y, s(66), s(36)),
             label: copy::UP_FOLDER,
             icon: BtnIcon::ChevronUp,
+            tone: LiquidTone::Clear,
             active: false,
             enabled: snap.root.parent().is_some() && enabled,
             danger: false,
@@ -2219,7 +2388,7 @@ fn paint_disk_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
 
     let sel = d.disk_selected_row.and_then(|i| rows.get(i));
     let can_recycle = sel.is_some_and(|e| e.protection == PathProtection::Deletable);
-    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
+    let action_rect = Rect::new(area.left, area.bottom - s(58), area.width(), s(56));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -2229,9 +2398,22 @@ fn paint_disk_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFrame)
             primary_danger: true,
         },
         &[
-            (HitId::DiskExplore, copy::SHOW_IN_EXPLORER, true, false),
-            (HitId::DiskOpen, copy::OPEN_FOLDER, sel.is_some(), false),
+            DockBtn {
+                id: HitId::DiskOpen,
+                label: copy::OPEN_FOLDER,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: sel.is_some(),
+            },
+            DockBtn {
+                id: HitId::DiskExplore,
+                label: copy::SHOW_IN_EXPLORER,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: true,
+            },
         ],
+        &[],
         frame,
     );
 }
@@ -2248,6 +2430,21 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
             d.repair_items.len(),
             d.repair_scanned_count,
         ),
+        &[
+            HeaderBtn {
+                id: HitId::RepairSfc,
+                label: copy::VERIFY_WINDOWS_SFC,
+                icon: BtnIcon::Shield,
+                enabled: true,
+            },
+            HeaderBtn {
+                id: HitId::Rescan,
+                label: copy::RESCAN,
+                icon: BtnIcon::Refresh,
+                enabled: true,
+            },
+        ],
+        frame,
     );
 
     let bar_y = area.top + s(66);
@@ -2297,13 +2494,14 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
         },
     );
     frame.dll_rect = Some(edit_rect);
-    draw_glass_pill(
+    draw_liquid_glass_button(
         ctx,
         PillOpts {
             id: HitId::RepairFindDll,
             rect: find_rect,
             label: copy::REPAIR_FIND_DLL,
             icon: BtnIcon::None,
+            tone: LiquidTone::Clear,
             active: false,
             enabled,
             danger: false,
@@ -2336,7 +2534,7 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
         });
     }
 
-    let action_rect = Rect::new(area.left, area.bottom - s(56), area.width(), s(54));
+    let action_rect = Rect::new(area.left, area.bottom - s(58), area.width(), s(56));
     paint_action_bar(
         ctx,
         ActionBarOpts {
@@ -2346,21 +2544,36 @@ fn paint_repair_workspace(ctx: &RenderCtx<'_>, area: Rect, frame: &mut SceneFram
             primary_danger: false,
         },
         &[
-            (
-                HitId::RepairSelectAll,
-                copy::SELECT_MISSING,
-                !d.repair_visible.is_empty(),
-                false,
-            ),
-            (
-                HitId::RepairClearSel,
-                copy::CLEAR_SELECTION,
-                !d.repair_checked.is_empty(),
-                false,
-            ),
-            (HitId::RepairCheckExe, copy::CHECK_EXE_DLLS, true, false),
-            (HitId::RepairScanFolder, copy::SCAN_FOLDER, true, false),
-            (HitId::RepairSfc, copy::VERIFY_WINDOWS_SFC, true, false),
+            DockBtn {
+                id: HitId::RepairSelectAll,
+                label: copy::SELECT_MISSING,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: !d.repair_visible.is_empty(),
+            },
+            DockBtn {
+                id: HitId::RepairClearSel,
+                label: copy::CLEAR_SELECTION,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: !d.repair_checked.is_empty(),
+            },
+        ],
+        &[
+            DockBtn {
+                id: HitId::RepairCheckExe,
+                label: copy::CHECK_EXE_DLLS,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: true,
+            },
+            DockBtn {
+                id: HitId::RepairScanFolder,
+                label: copy::SCAN_FOLDER,
+                icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
+                enabled: true,
+            },
         ],
         frame,
     );
@@ -2373,10 +2586,9 @@ fn paint_search_box(ctx: &RenderCtx<'_>, opts: SearchBoxOpts) -> (Rect, Option<R
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let r = opts.rect;
-    let radius = s(10) as f32;
     let clear_rect = opts.show_clear.then(|| {
         let sz = s(22);
-        Rect::new(r.right - sz - s(7), r.top + (r.height() - sz) / 2, sz, sz)
+        Rect::new(r.right - sz - s(8), r.top + (r.height() - sz) / 2, sz, sz)
     });
 
     if !t.contrast {
@@ -2395,29 +2607,37 @@ fn paint_search_box(ctx: &RenderCtx<'_>, opts: SearchBoxOpts) -> (Rect, Option<R
             );
         }
         if let Some(g) = ctx.gfx() {
-            let rim = if opts.focused {
-                gdiplus::argb(220, ctx.accent_a)
-            } else {
-                gdiplus::white_argb(28)
+            let style = LiquidGlassStyle {
+                tint_top: gdiplus::argb(255, t.field),
+                tint_bottom: gdiplus::argb(255, t.field),
+                rim_outer: if opts.focused {
+                    gdiplus::argb(225, ctx.accent_a)
+                } else {
+                    gdiplus::white_argb(30)
+                },
+                rim_specular: if opts.focused {
+                    gdiplus::argb(240, mix(ctx.accent_a, rgb_white(), 0.35))
+                } else {
+                    gdiplus::white_argb(85)
+                },
+                rim_bottom: gdiplus::white_argb(18),
+                shadow_alpha: 24,
             };
-            let stroke_w = if opts.focused { 1.4 } else { 1.0 };
-            g.fill_round_rect(r, radius, gdiplus::argb(255, t.field));
-            let stroke_r = Rect::new(r.left, r.top, r.width() - 1, r.height() - 1);
-            g.stroke_round_rect(stroke_r, radius, rim, stroke_w);
+            g.draw_liquid_glass_capsule(r, style);
             let icon_color = if opts.focused {
                 gdiplus::argb(245, ctx.accent_a)
             } else {
                 gdiplus::argb(185, t.muted)
             };
             g.draw_search_icon(
-                (r.left + s(16)) as f32,
+                (r.left + s(18)) as f32,
                 (r.top + r.height() / 2) as f32,
                 s(6) as f32,
                 icon_color,
             );
             if let Some(clr) = clear_rect {
                 let hov = ctx.hover(HitId::AppClearSearch);
-                let bg_a = (26.0 + hov * 36.0).round() as u8;
+                let bg_a = (28.0 + hov * 38.0).round() as u8;
                 g.fill_circle(
                     (clr.left + clr.width() / 2) as f32,
                     (clr.top + clr.height() / 2) as f32,
@@ -2436,7 +2656,7 @@ fn paint_search_box(ctx: &RenderCtx<'_>, opts: SearchBoxOpts) -> (Rect, Option<R
     } else {
         ctx.gdi().glass(
             r,
-            s(10),
+            r.height() / 2,
             if opts.focused { t.accent } else { t.border },
             t.field,
             t.field,
@@ -2446,12 +2666,12 @@ fn paint_search_box(ctx: &RenderCtx<'_>, opts: SearchBoxOpts) -> (Rect, Option<R
         }
     }
 
-    let right_pad = if clear_rect.is_some() { s(36) } else { s(12) };
+    let right_pad = if clear_rect.is_some() { s(36) } else { s(14) };
     let edit_h = s(19);
     let edit_rect = Rect::new(
-        r.left + s(32),
+        r.left + s(34),
         r.top + (r.height() - edit_h) / 2,
-        (r.width() - s(32) - right_pad).max(s(40)),
+        (r.width() - s(34) - right_pad).max(s(40)),
         edit_h,
     );
     (edit_rect, clear_rect)
@@ -2496,16 +2716,19 @@ fn paint_segmented_bar(
     if !t.contrast
         && let Some(g) = ctx.gfx()
     {
-        g.glass_card(
+        g.draw_liquid_glass_capsule(
             track,
-            s(10) as f32,
-            gdiplus::argb(176, t.field),
-            gdiplus::argb(192, mix(t.field, t.background, 0.25)),
-            gdiplus::white_argb(20),
-            16,
+            LiquidGlassStyle {
+                tint_top: gdiplus::white_argb(14),
+                tint_bottom: gdiplus::white_argb(6),
+                rim_outer: gdiplus::white_argb(26),
+                rim_specular: gdiplus::white_argb(72),
+                rim_bottom: gdiplus::white_argb(18),
+                shadow_alpha: 20,
+            },
         );
     } else {
-        ctx.gdi().glass(track, s(10), t.border, t.field, t.field);
+        ctx.gdi().glass(track, h / 2, t.border, t.field, t.field);
     }
 
     let mut sx = x + pad;
@@ -2522,26 +2745,35 @@ fn paint_segmented_bar(
             && let Some(g) = ctx.gfx()
         {
             if it.active {
-                g.glass_card(
+                g.draw_liquid_glass_capsule(
                     sr,
-                    s(7) as f32,
-                    gdiplus::argb(232, mix(t.raised, ctx.accent_a, 0.28)),
-                    gdiplus::argb(222, mix(t.surface, ctx.accent_b, 0.16)),
-                    gdiplus::white_argb(38),
-                    36,
+                    LiquidGlassStyle {
+                        tint_top: gdiplus::argb(142, mix(t.raised, ctx.accent_a, 0.34)),
+                        tint_bottom: gdiplus::argb(128, mix(t.surface, ctx.accent_b, 0.18)),
+                        rim_outer: gdiplus::white_argb(56),
+                        rim_specular: gdiplus::white_argb(150),
+                        rim_bottom: gdiplus::argb(95, ctx.accent_b),
+                        shadow_alpha: 26,
+                    },
                 );
             } else if hov > 0.02 {
                 g.fill_round_rect(
                     sr,
-                    s(7) as f32,
-                    gdiplus::white_argb((hov * 18.0).round() as u8),
+                    seg_h as f32 * 0.5,
+                    gdiplus::white_argb((hov * 22.0).round() as u8),
                 );
             }
             if ctx.is_focused(it.id) {
-                g.stroke_round_rect(sr, s(7) as f32, gdiplus::argb(210, ctx.accent_a), 1.3);
+                g.stroke_round_rect(
+                    sr,
+                    seg_h as f32 * 0.5,
+                    gdiplus::argb(210, ctx.accent_a),
+                    1.3,
+                );
             }
         } else if it.active {
-            ctx.gdi().glass(sr, s(7), ctx.accent_a, t.raised, t.surface);
+            ctx.gdi()
+                .glass(sr, seg_h / 2, ctx.accent_a, t.raised, t.surface);
         }
 
         let ink = if !it.enabled {
@@ -2795,22 +3027,25 @@ fn paint_checkbox(ctx: &RenderCtx<'_>, rect: Rect, checked: bool, hov: f32) {
 }
 
 fn paint_tag_pill(ctx: &RenderCtx<'_>, rect: Rect, label: &str, color: Color) {
-    let s = |v| ctx.s(v);
-    let bg = mix(ctx.theme.surface, color, 0.20);
-    let rim = mix(ctx.theme.surface, color, 0.55);
+    let r = rect.height() / 2;
     if !ctx.theme.contrast
         && let Some(g) = ctx.gfx()
     {
-        g.glass_card(
+        g.draw_liquid_glass_capsule(
             rect,
-            s(10) as f32,
-            gdiplus::argb(235, bg),
-            gdiplus::argb(235, bg),
-            gdiplus::argb(210, rim),
-            18,
+            LiquidGlassStyle {
+                tint_top: gdiplus::argb(42, color),
+                tint_bottom: gdiplus::argb(20, color),
+                rim_outer: gdiplus::argb(115, color),
+                rim_specular: gdiplus::argb(165, mix(color, rgb_white(), 0.45)),
+                rim_bottom: gdiplus::argb(45, color),
+                shadow_alpha: 0,
+            },
         );
     } else {
-        ctx.gdi().glass(rect, s(10), rim, bg, bg);
+        let bg = mix(ctx.theme.surface, color, 0.20);
+        let rim = mix(ctx.theme.surface, color, 0.55);
+        ctx.gdi().glass(rect, r, rim, bg, bg);
     }
     ctx.gdi().text(rect, label, ctx.fonts.eyebrow, color, true);
 }
@@ -3257,7 +3492,7 @@ fn draw_button_glow(ctx: &RenderCtx<'_>, rect: Rect, danger: bool, strength: f32
     }
 }
 
-fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
+fn draw_liquid_glass_button(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let hov = if opts.enabled {
@@ -3271,82 +3506,125 @@ fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFra
         0.0
     };
     frame.push(opts.id, opts.rect, opts.enabled);
-    let radius = s(10);
-    let accent = if opts.danger { t.danger } else { ctx.accent_a };
-    let ink = if !opts.enabled {
-        mix(t.muted, t.background, 0.28)
-    } else if opts.active {
-        t.ink
-    } else if opts.danger {
-        mix(t.text, t.danger, 0.55)
+
+    let effective_tone = if opts.danger && opts.tone == LiquidTone::Clear {
+        LiquidTone::Coral
     } else {
-        mix(t.text, t.muted, 0.14 - hov * 0.14)
+        opts.tone
+    };
+    let ink = match effective_tone {
+        LiquidTone::Emerald => mix(t.success, rgb_white(), 0.58),
+        LiquidTone::Coral => mix(t.danger, rgb_white(), 0.45),
+        LiquidTone::Accent => t.ink,
+        LiquidTone::Clear if !opts.enabled => mix(t.muted, t.background, 0.22),
+        LiquidTone::Clear => mix(t.text, t.muted, 0.14 - hov * 0.14),
     };
 
     if !t.contrast {
-        if opts.active && opts.enabled {
-            draw_button_glow(ctx, opts.rect, opts.danger, 0.34 + hov * 0.28);
+        if effective_tone == LiquidTone::Accent && opts.enabled {
+            draw_button_glow(ctx, opts.rect, false, 0.30 + hov * 0.24);
         }
         if let Some(g) = ctx.gfx() {
-            if opts.active {
-                g.draw_squircle_button(
-                    opts.rect,
-                    radius as f32,
-                    GlowStyle {
-                        start: mix(accent, t.background, prs * 0.2),
-                        end: mix(
-                            if opts.danger { t.warning } else { ctx.accent_b },
-                            t.background,
-                            prs * 0.2,
-                        ),
-                        rim: if ctx.is_focused(opts.id) {
-                            gdiplus::white_argb(240)
-                        } else {
-                            gdiplus::white_argb(145)
-                        },
-                    },
-                );
-            } else {
-                let fill_a = if opts.enabled {
-                    (15.0 + hov * 14.0 - prs * 5.0).max(8.0).round() as u8
-                } else {
-                    8
-                };
-                let bot_a = if opts.enabled {
-                    (9.0 + hov * 10.0).round() as u8
-                } else {
-                    5
-                };
-                let rim_c = if ctx.is_focused(opts.id) {
-                    gdiplus::argb(215, accent)
-                } else if opts.danger && opts.enabled {
-                    gdiplus::argb((95.0 + hov * 80.0).round() as u8, t.danger)
-                } else {
-                    gdiplus::white_argb(if opts.enabled {
-                        (24.0 + hov * 24.0).round() as u8
+            let style = match effective_tone {
+                LiquidTone::Emerald => LiquidGlassStyle {
+                    tint_top: gdiplus::argb(46, t.success),
+                    tint_bottom: gdiplus::argb(22, t.success),
+                    rim_outer: gdiplus::argb(122, t.success),
+                    rim_specular: gdiplus::argb(190, mix(t.success, rgb_white(), 0.55)),
+                    rim_bottom: gdiplus::argb(64, t.success),
+                    shadow_alpha: 24,
+                },
+                LiquidTone::Coral => LiquidGlassStyle {
+                    tint_top: gdiplus::argb((48.0 + hov * 24.0).round() as u8, t.danger),
+                    tint_bottom: gdiplus::argb((22.0 + hov * 14.0).round() as u8, t.danger),
+                    rim_outer: gdiplus::argb((122.0 + hov * 45.0).round() as u8, t.danger),
+                    rim_specular: gdiplus::argb(190, mix(t.danger, rgb_white(), 0.55)),
+                    rim_bottom: gdiplus::argb(64, t.danger),
+                    shadow_alpha: 24,
+                },
+                LiquidTone::Accent => LiquidGlassStyle {
+                    tint_top: gdiplus::argb(
+                        (124.0 + hov * 28.0 - prs * 16.0).round() as u8,
+                        ctx.accent_a,
+                    ),
+                    tint_bottom: gdiplus::argb(
+                        (92.0 + hov * 24.0 - prs * 14.0).round() as u8,
+                        ctx.accent_b,
+                    ),
+                    rim_outer: gdiplus::white_argb(72),
+                    rim_specular: gdiplus::white_argb(180),
+                    rim_bottom: gdiplus::argb(95, ctx.accent_b),
+                    shadow_alpha: 28,
+                },
+                LiquidTone::Clear => {
+                    let top_a = if opts.enabled {
+                        (20.0 + hov * 18.0 - prs * 6.0).max(10.0).round() as u8
                     } else {
-                        12
-                    })
-                };
-                g.glass_card(
-                    opts.rect,
-                    radius as f32,
-                    gdiplus::white_argb(fill_a),
-                    gdiplus::white_argb(bot_a),
-                    rim_c,
-                    if opts.enabled { 24 } else { 8 },
-                );
-            }
+                        10
+                    };
+                    let bot_a = if opts.enabled {
+                        (7.0 + hov * 8.0).round() as u8
+                    } else {
+                        4
+                    };
+                    let rim_outer = if ctx.is_focused(opts.id) {
+                        gdiplus::argb(215, ctx.accent_a)
+                    } else {
+                        gdiplus::white_argb(if opts.enabled {
+                            (34.0 + hov * 28.0).round() as u8
+                        } else {
+                            16
+                        })
+                    };
+                    let rim_spec = gdiplus::white_argb(if opts.enabled {
+                        (105.0 + hov * 40.0).round() as u8
+                    } else {
+                        36
+                    });
+                    LiquidGlassStyle {
+                        tint_top: gdiplus::white_argb(top_a),
+                        tint_bottom: gdiplus::white_argb(bot_a),
+                        rim_outer,
+                        rim_specular: rim_spec,
+                        rim_bottom: gdiplus::white_argb(if opts.enabled { 28 } else { 10 }),
+                        shadow_alpha: if opts.enabled { 22 } else { 8 },
+                    }
+                }
+            };
+            g.draw_liquid_glass_capsule(opts.rect, style);
             if opts.icon != BtnIcon::None {
                 let icx = (opts.rect.left + s(16)) as f32;
                 let icy = (opts.rect.top + opts.rect.height() / 2) as f32;
                 let ir = s(5).max(4) as f32;
-                let ic = gdiplus::argb(if opts.enabled { 235 } else { 110 }, ink);
+                let ic = gdiplus::argb(
+                    if opts.enabled || effective_tone == LiquidTone::Emerald {
+                        238
+                    } else {
+                        110
+                    },
+                    ink,
+                );
                 match opts.icon {
                     BtnIcon::Refresh => g.draw_refresh_icon(icx, icy, ir, ic),
                     BtnIcon::ChevronUp => g.draw_chevron_up_icon(icx, icy, ir, ic),
                     BtnIcon::Shield => g.draw_shield_icon(icx, icy, ir, ic),
                     BtnIcon::Gear => g.draw_gear_icon(icx, icy, ir, ic),
+                    BtnIcon::DotEmerald => {
+                        g.fill_circle(
+                            icx - s(2) as f32,
+                            icy,
+                            s(3).max(3) as f32,
+                            gdiplus::argb(245, t.success),
+                        );
+                    }
+                    BtnIcon::DotCoral => {
+                        g.fill_circle(
+                            icx - s(2) as f32,
+                            icy,
+                            s(3).max(3) as f32,
+                            gdiplus::argb(245, t.danger),
+                        );
+                    }
                     BtnIcon::None => {}
                 }
             }
@@ -3354,31 +3632,36 @@ fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFra
     } else {
         ctx.gdi().glass(
             opts.rect,
-            radius,
+            opts.rect.height() / 2,
             if opts.active || ctx.is_focused(opts.id) {
-                accent
+                t.accent
             } else {
                 t.border
             },
-            if opts.active { accent } else { t.raised },
+            if opts.active { t.accent } else { t.raised },
             t.surface,
         );
     }
 
-    let text_rect = if opts.icon != BtnIcon::None {
-        Rect::new(
+    let text_rect = match opts.icon {
+        BtnIcon::None => opts.rect,
+        BtnIcon::DotEmerald | BtnIcon::DotCoral => Rect::new(
+            opts.rect.left + s(20),
+            opts.rect.top,
+            opts.rect.width() - s(24),
+            opts.rect.height(),
+        ),
+        _ => Rect::new(
             opts.rect.left + s(24),
             opts.rect.top,
             opts.rect.width() - s(28),
             opts.rect.height(),
-        )
-    } else {
-        opts.rect
+        ),
     };
     ctx.gdi().text(
         text_rect,
         opts.label,
-        if opts.active {
+        if opts.active || effective_tone == LiquidTone::Emerald {
             ctx.fonts.small_bold
         } else {
             ctx.fonts.small
@@ -3388,8 +3671,7 @@ fn draw_glass_pill(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFra
     );
 }
 
-fn draw_primary_cta(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
-    let s = |v| ctx.s(v);
+fn draw_liquid_primary_cta(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFrame) {
     let t = ctx.theme;
     let hov = if opts.enabled {
         ctx.hover(opts.id)
@@ -3402,55 +3684,58 @@ fn draw_primary_cta(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFr
         0.0
     };
     frame.push(opts.id, opts.rect, opts.enabled);
-    let radius = s(11);
     let (start, end) = if opts.danger {
         (
-            mix(t.danger, rgb_white(), hov * 0.09),
-            mix(rgb_coral(), rgb_white(), hov * 0.07),
+            mix(t.danger, rgb_white(), hov * 0.10),
+            mix(rgb_coral(), rgb_white(), hov * 0.08),
         )
     } else {
         (
-            mix(ctx.accent_a, rgb_white(), hov * 0.11),
-            mix(ctx.accent_b, rgb_white(), hov * 0.09),
+            mix(ctx.accent_a, rgb_white(), hov * 0.12),
+            mix(ctx.accent_b, rgb_white(), hov * 0.10),
         )
     };
-    let s1 = mix(
-        start,
-        t.background,
-        if opts.enabled { prs * 0.2 } else { 0.45 },
-    );
-    let s2 = mix(
-        end,
-        t.background,
-        if opts.enabled { prs * 0.2 } else { 0.45 },
-    );
+    let s1 = mix(start, t.background, prs * 0.2);
+    let s2 = mix(end, t.background, prs * 0.2);
 
     if !t.contrast {
         if opts.enabled {
             draw_button_glow(ctx, opts.rect, opts.danger, 0.56 + hov * 0.36);
         }
         if let Some(g) = ctx.gfx() {
-            g.draw_squircle_button(
-                opts.rect,
-                radius as f32,
-                GlowStyle {
-                    start: s1,
-                    end: s2,
-                    rim: if ctx.is_focused(opts.id) {
+            let style = if opts.enabled {
+                LiquidGlassStyle {
+                    tint_top: gdiplus::argb(226, s1),
+                    tint_bottom: gdiplus::argb(238, s2),
+                    rim_outer: if ctx.is_focused(opts.id) {
                         gdiplus::white_argb(245)
                     } else {
-                        gdiplus::white_argb(if opts.enabled { 165 } else { 60 })
+                        gdiplus::white_argb(128)
                     },
-                },
-            );
+                    rim_specular: gdiplus::white_argb(210),
+                    rim_bottom: gdiplus::white_argb(95),
+                    shadow_alpha: 42,
+                }
+            } else {
+                // Disabled primary CTA becomes a calm frosted Clear Liquid Glass capsule (zero muddy slab).
+                LiquidGlassStyle {
+                    tint_top: gdiplus::white_argb(14),
+                    tint_bottom: gdiplus::white_argb(6),
+                    rim_outer: gdiplus::white_argb(22),
+                    rim_specular: gdiplus::white_argb(48),
+                    rim_bottom: gdiplus::white_argb(10),
+                    shadow_alpha: 10,
+                }
+            };
+            g.draw_liquid_glass_capsule(opts.rect, style);
         }
     } else {
         ctx.gdi().glass(
             opts.rect,
-            radius,
+            opts.rect.height() / 2,
             if opts.enabled { start } else { t.border },
-            s1,
-            s2,
+            if opts.enabled { s1 } else { t.surface },
+            if opts.enabled { s2 } else { t.surface },
         );
     }
     ctx.gdi().text(
@@ -3460,7 +3745,7 @@ fn draw_primary_cta(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFr
         if opts.enabled {
             t.ink
         } else {
-            mix(t.muted, t.background, 0.25)
+            mix(t.muted, t.background, 0.20)
         },
         true,
     );
@@ -3469,35 +3754,39 @@ fn draw_primary_cta(ctx: &RenderCtx<'_>, opts: PillOpts<'_>, frame: &mut SceneFr
 fn paint_action_bar(
     ctx: &RenderCtx<'_>,
     opts: ActionBarOpts<'_>,
-    secondary: &[(HitId, &str, bool, bool)],
+    primary_group: &[DockBtn<'_>],
+    context_group: &[DockBtn<'_>],
     frame: &mut SceneFrame,
 ) {
     let s = |v| ctx.s(v);
     let t = ctx.theme;
     let bar = opts.rect;
-    let dock_r = s(15) as f32;
 
-    // 1. Confirmation mode: crimson-obsidian frosted command dock with warning emblem.
+    // 1. Confirmation mode: crimson-obsidian Liquid Glass floating capsule dock.
     if let Some(confirm) = &ctx.data.confirm {
         if !t.contrast
             && let Some(g) = ctx.gfx()
         {
-            g.glass_card(
+            g.draw_liquid_glass_capsule(
                 bar,
-                dock_r,
-                gdiplus::argb(232, mix(t.surface, t.danger, 0.22)),
-                gdiplus::argb(232, mix(t.surface, t.danger, 0.14)),
-                gdiplus::argb(180, mix(t.border, t.danger, 0.65)),
-                40,
+                LiquidGlassStyle {
+                    tint_top: gdiplus::argb(72, t.danger),
+                    tint_bottom: gdiplus::argb(42, mix(t.surface, t.danger, 0.5)),
+                    rim_outer: gdiplus::argb(150, t.danger),
+                    rim_specular: gdiplus::argb(185, mix(t.danger, rgb_white(), 0.5)),
+                    rim_bottom: gdiplus::argb(65, t.danger),
+                    shadow_alpha: 38,
+                },
             );
             g.draw_warning_icon(
-                (bar.left + s(24)) as f32,
+                (bar.left + s(26)) as f32,
                 (bar.top + bar.height() / 2) as f32,
                 s(9) as f32,
                 gdiplus::argb(245, t.danger),
             );
         } else {
-            ctx.gdi().glass(bar, s(15), t.danger, t.raised, t.surface);
+            ctx.gdi()
+                .glass(bar, bar.height() / 2, t.danger, t.raised, t.surface);
         }
         let no_rect = Rect::new(
             bar.right - s(212),
@@ -3508,37 +3797,39 @@ fn paint_action_bar(
         let yes_rect = Rect::new(
             bar.right - s(114),
             bar.top + (bar.height() - s(36)) / 2,
-            s(104),
+            s(102),
             s(36),
         );
-        let msg_w = (no_rect.left - bar.left - s(52)).max(s(120));
+        let msg_w = (no_rect.left - bar.left - s(54)).max(s(120));
         ctx.gdi().text(
-            Rect::new(bar.left + s(42), bar.top, msg_w, bar.height()),
+            Rect::new(bar.left + s(44), bar.top, msg_w, bar.height()),
             &format!("{}  {}", confirm.title, confirm.detail),
             ctx.fonts.body_bold,
             t.text,
             false,
         );
-        draw_glass_pill(
+        draw_liquid_glass_button(
             ctx,
             PillOpts {
                 id: HitId::ConfirmNo,
                 rect: no_rect,
                 label: copy::CANCEL,
                 icon: BtnIcon::None,
+                tone: LiquidTone::Clear,
                 active: false,
                 enabled: true,
                 danger: false,
             },
             frame,
         );
-        draw_primary_cta(
+        draw_liquid_primary_cta(
             ctx,
             PillOpts {
                 id: HitId::ConfirmYes,
                 rect: yes_rect,
                 label: copy::CONFIRM,
                 icon: BtnIcon::None,
+                tone: LiquidTone::Coral,
                 active: true,
                 enabled: true,
                 danger: true,
@@ -3548,32 +3839,36 @@ fn paint_action_bar(
         return;
     }
 
-    // 2. Blocking action running: calm frosted command dock with smooth 8-spoke spinner.
+    // 2. Blocking action running: calm Liquid Glass floating capsule dock with spinner.
     if ctx.data.action_busy {
         if !t.contrast
             && let Some(g) = ctx.gfx()
         {
-            g.glass_card(
+            g.draw_liquid_glass_capsule(
                 bar,
-                dock_r,
-                gdiplus::argb(215, mix(t.surface, ctx.accent_a, 0.14)),
-                gdiplus::argb(215, t.surface),
-                gdiplus::argb(150, ctx.accent_a),
-                32,
+                LiquidGlassStyle {
+                    tint_top: gdiplus::argb(46, ctx.accent_a),
+                    tint_bottom: gdiplus::argb(24, ctx.accent_b),
+                    rim_outer: gdiplus::argb(128, ctx.accent_a),
+                    rim_specular: gdiplus::white_argb(135),
+                    rim_bottom: gdiplus::argb(58, ctx.accent_b),
+                    shadow_alpha: 32,
+                },
             );
             let phase = (ctx.anim.elapsed_secs(t.motion_enabled) * 1.25).fract();
             g.draw_activity_spinner(
-                (bar.left + s(26)) as f32,
+                (bar.left + s(28)) as f32,
                 (bar.top + bar.height() / 2) as f32,
                 s(8) as f32,
                 phase,
                 ctx.accent_a,
             );
         } else {
-            ctx.gdi().glass(bar, s(15), t.accent, t.raised, t.surface);
+            ctx.gdi()
+                .glass(bar, bar.height() / 2, t.accent, t.raised, t.surface);
         }
         ctx.gdi().text(
-            Rect::new(bar.left + s(46), bar.top, bar.width() - s(60), bar.height()),
+            Rect::new(bar.left + s(48), bar.top, bar.width() - s(64), bar.height()),
             ctx.data.status,
             ctx.fonts.body,
             t.text,
@@ -3582,47 +3877,29 @@ fn paint_action_bar(
         return;
     }
 
-    // 3. Normal mode: unified floating frosted glass command dock.
+    // 3. Normal mode: floating full-capsule Apple Liquid Glass command dock.
     if !t.contrast
         && let Some(g) = ctx.gfx()
     {
-        g.glass_card(
+        g.draw_liquid_glass_capsule(
             bar,
-            dock_r,
-            gdiplus::argb(205, mix(t.surface, t.raised, 0.36)),
-            gdiplus::argb(218, mix(t.surface, t.field, 0.42)),
-            gdiplus::white_argb(24),
-            42,
+            LiquidGlassStyle {
+                tint_top: gdiplus::white_argb(18),
+                tint_bottom: gdiplus::white_argb(8),
+                rim_outer: gdiplus::white_argb(30),
+                rim_specular: gdiplus::white_argb(92),
+                rim_bottom: gdiplus::white_argb(22),
+                shadow_alpha: 36,
+            },
         );
     } else {
-        ctx.gdi().glass(bar, s(15), t.border, t.surface, t.surface);
+        ctx.gdi()
+            .glass(bar, bar.height() / 2, t.border, t.surface, t.surface);
     }
 
     let btn_h = s(36);
     let btn_y = bar.top + (bar.height() - btn_h) / 2;
-    let mut x = bar.left + s(10);
-    let rescan_w = s(94);
-    let rescan_lbl = if ctx.data.mode == Mode::Apps {
-        copy::REFRESH
-    } else {
-        copy::RESCAN
-    };
-    draw_glass_pill(
-        ctx,
-        PillOpts {
-            id: HitId::Rescan,
-            rect: Rect::new(x, btn_y, rescan_w, btn_h),
-            label: rescan_lbl,
-            icon: BtnIcon::Refresh,
-            active: false,
-            enabled: true,
-            danger: false,
-        },
-        frame,
-    );
-    x += rescan_w + s(8);
-
-    let cta_w = (s(46) + opts.primary_label.len() as i32 * s(8)).clamp(s(132), s(200));
+    let cta_w = (s(48) + opts.primary_label.len() as i32 * s(8)).clamp(s(132), s(202));
     let cta_h = s(38);
     let cta_rect = Rect::new(
         bar.right - s(10) - cta_w,
@@ -3631,34 +3908,85 @@ fn paint_action_bar(
         cta_h,
     );
 
-    for &(id, label, enabled, danger) in secondary {
-        let w = (s(24) + label.len() as i32 * s(6)).clamp(s(60), s(114));
-        if x + w > cta_rect.left - s(10) {
+    let mut x = bar.left + s(12);
+    for btn in primary_group {
+        let icon_pad = match btn.icon {
+            BtnIcon::None => 0,
+            BtnIcon::DotEmerald | BtnIcon::DotCoral => s(14),
+            _ => s(18),
+        };
+        let w = (s(26) + icon_pad + btn.label.chars().count() as i32 * s(6)).clamp(s(62), s(134));
+        if x + w > cta_rect.left - s(12) {
             break;
         }
-        draw_glass_pill(
+        draw_liquid_glass_button(
             ctx,
             PillOpts {
-                id,
+                id: btn.id,
                 rect: Rect::new(x, btn_y, w, btn_h),
-                label,
-                icon: BtnIcon::None,
+                label: btn.label,
+                icon: btn.icon,
+                tone: btn.tone,
                 active: false,
-                enabled,
-                danger,
+                enabled: btn.enabled,
+                danger: false,
             },
             frame,
         );
-        x += w + s(6);
+        x += w + s(8);
     }
 
-    draw_primary_cta(
+    if !primary_group.is_empty() && !context_group.is_empty() && x + s(18) < cta_rect.left {
+        if !t.contrast
+            && let Some(g) = ctx.gfx()
+        {
+            g.draw_line(
+                (x + s(2)) as f32,
+                (bar.top + s(16)) as f32,
+                (x + s(2)) as f32,
+                (bar.bottom - s(16)) as f32,
+                gdiplus::white_argb(26),
+                1.0,
+            );
+        }
+        x += s(12);
+    }
+
+    for btn in context_group {
+        let icon_pad = match btn.icon {
+            BtnIcon::None => 0,
+            BtnIcon::DotEmerald | BtnIcon::DotCoral => s(14),
+            _ => s(18),
+        };
+        let w = (s(26) + icon_pad + btn.label.chars().count() as i32 * s(6)).clamp(s(62), s(134));
+        if x + w > cta_rect.left - s(12) {
+            break;
+        }
+        draw_liquid_glass_button(
+            ctx,
+            PillOpts {
+                id: btn.id,
+                rect: Rect::new(x, btn_y, w, btn_h),
+                label: btn.label,
+                icon: btn.icon,
+                tone: btn.tone,
+                active: false,
+                enabled: btn.enabled,
+                danger: false,
+            },
+            frame,
+        );
+        x += w + s(8);
+    }
+
+    draw_liquid_primary_cta(
         ctx,
         PillOpts {
             id: HitId::PrimaryAction,
             rect: cta_rect,
             label: opts.primary_label,
             icon: BtnIcon::None,
+            tone: LiquidTone::Accent,
             active: true,
             enabled: opts.primary_enabled,
             danger: opts.primary_danger,

@@ -28,7 +28,7 @@ use crate::repair::{
 use crate::strings as copy;
 use crate::win::process::{self, BlockingApp};
 use crate::win::storage::{self, DriveInfo, SystemTelemetry, TelemetrySampler};
-use crate::win::{Handle, icons, shell, wide};
+use crate::win::{Handle, ScanProgress, icons, set_current_thread_below_normal, shell, wide};
 
 use glass::{Animator, Canvas, Color, InvalidateRect, Rect, Theme, TickInput, apply_dc_colors};
 use native::*;
@@ -157,9 +157,13 @@ struct State {
 
     // Independent background workers (scans never block tab switching)
     catalog_worker: Option<Receiver<Catalog>>,
+    catalog_progress: Option<Arc<ScanProgress>>,
     smart_scan_worker: Option<(Arc<AtomicBool>, Receiver<Vec<CleanItem>>)>,
+    smart_progress: Option<Arc<ScanProgress>>,
     disk_scan_worker: Option<(Arc<AtomicBool>, Receiver<io::Result<AnalyzerSnapshot>>)>,
+    disk_progress: Option<Arc<ScanProgress>>,
     repair_scan_worker: Option<Receiver<RepairScanReport>>,
+    repair_progress: Option<Arc<ScanProgress>>,
     folder_scan_worker: Option<(Arc<AtomicBool>, Receiver<io::Result<FolderScanResult>>)>,
     sfc_verify_worker: Option<Receiver<io::Result<SfcVerifyReport>>>,
     action_worker: Option<Receiver<ActionWork>>,
@@ -494,6 +498,12 @@ impl State {
             status,
             action_busy: self.action_worker.is_some(),
             scanning: self.is_active_mode_scanning(),
+            scan_progress: match self.mode {
+                Mode::SmartClean => self.smart_progress.as_ref().map(|p| p.snapshot()),
+                Mode::Apps => self.catalog_progress.as_ref().map(|p| p.snapshot()),
+                Mode::DiskAnalyzer => self.disk_progress.as_ref().map(|p| p.snapshot()),
+                Mode::SystemRepair => self.repair_progress.as_ref().map(|p| p.snapshot()),
+            },
             can_cancel_scan,
             sfc_running: self.mode == Mode::SystemRepair && self.sfc_verify_worker.is_some(),
             focused: self.focused,
@@ -1011,13 +1021,16 @@ impl State {
         if self.catalog_worker.is_some() {
             return;
         }
+        let progress = Arc::new(ScanProgress::new());
+        let worker_progress = Arc::clone(&progress);
         let (sender, receiver) = mpsc::channel();
         match thread::Builder::new()
             .name("catalog-scan".into())
             .spawn(move || {
-                drop(sender.send(inventory::catalog()));
+                drop(sender.send(inventory::catalog_with_progress(Some(&worker_progress))));
             }) {
             Ok(_) => {
+                self.catalog_progress = Some(progress);
                 self.catalog_worker = Some(receiver);
                 self.set_mode_status(Mode::Apps, copy::LOADING);
                 self.ensure_frame_timer();
@@ -1032,12 +1045,14 @@ impl State {
             match rx.try_recv() {
                 Ok(catalog) => {
                     self.catalog_worker = None;
+                    self.catalog_progress = None;
                     self.show_catalog(catalog);
                     self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.catalog_worker = None;
+                    self.catalog_progress = None;
                     self.set_mode_status(Mode::Apps, copy::WORKER_STOPPED);
                     self.ensure_frame_timer();
                     self.invalidate();
@@ -1049,12 +1064,14 @@ impl State {
             match rx.try_recv() {
                 Ok(items) => {
                     self.smart_scan_worker = None;
+                    self.smart_progress = None;
                     self.smart_scanned(items);
                     self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.smart_scan_worker = None;
+                    self.smart_progress = None;
                     self.set_mode_status(Mode::SmartClean, copy::WORKER_STOPPED);
                     self.ensure_frame_timer();
                     self.invalidate();
@@ -1066,12 +1083,14 @@ impl State {
             match rx.try_recv() {
                 Ok(result) => {
                     self.disk_scan_worker = None;
+                    self.disk_progress = None;
                     self.disk_scanned(result);
                     self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.disk_scan_worker = None;
+                    self.disk_progress = None;
                     self.set_mode_status(Mode::DiskAnalyzer, copy::WORKER_STOPPED);
                     self.ensure_frame_timer();
                     self.invalidate();
@@ -1083,12 +1102,14 @@ impl State {
             match rx.try_recv() {
                 Ok(report) => {
                     self.repair_scan_worker = None;
+                    self.repair_progress = None;
                     self.repair_scanned(report);
                     self.ensure_frame_timer();
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.repair_scan_worker = None;
+                    self.repair_progress = None;
                     self.set_mode_status(Mode::SystemRepair, copy::WORKER_STOPPED);
                     self.ensure_frame_timer();
                     self.invalidate();
@@ -1207,6 +1228,7 @@ impl State {
         if thread::Builder::new()
             .name("app-preview".into())
             .spawn(move || {
+                set_current_thread_below_normal();
                 let report = cleanup::inspect_app(&app, &worker_cancel);
                 if !worker_cancel.load(Ordering::Relaxed) {
                     drop(sender.send(report));
@@ -1307,6 +1329,7 @@ impl State {
         if thread::Builder::new()
             .name("app-sizes".into())
             .spawn(move || {
+                set_current_thread_below_normal();
                 let Ok(scanner) = AppSizeScanner::new(&all_apps) else {
                     return;
                 };
@@ -1377,6 +1400,7 @@ impl State {
         if thread::Builder::new()
             .name("app-icons".into())
             .spawn(move || {
+                set_current_thread_below_normal();
                 let mut resolver = Resolver::new(size);
                 let mut pending = Vec::new();
                 for app in apps {
@@ -1646,6 +1670,7 @@ impl State {
     fn cancel_smart_scan(&mut self) {
         if let Some((flag, _)) = self.smart_scan_worker.take() {
             flag.store(true, Ordering::Relaxed);
+            self.smart_progress = None;
             self.set_mode_status(Mode::SmartClean, copy::SCAN_CANCELED);
             self.ensure_frame_timer();
             self.invalidate();
@@ -1661,16 +1686,19 @@ impl State {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let progress = Arc::new(ScanProgress::new());
+        let worker_progress = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()
             .name("smart-scan".into())
             .spawn(move || {
-                let items = cleaner::scan_all(&worker_cancel);
+                let items = cleaner::scan_all_with_progress(&worker_cancel, Some(&worker_progress));
                 if !worker_cancel.load(Ordering::Relaxed) {
                     drop(tx.send(items));
                 }
             }) {
             Ok(_) => {
+                self.smart_progress = Some(progress);
                 self.smart_scan_worker = Some((cancel, rx));
                 self.set_mode_status(Mode::SmartClean, copy::SCANNING_PC);
                 self.ensure_frame_timer();
@@ -1913,6 +1941,7 @@ impl State {
     fn cancel_disk_scan(&mut self) {
         if let Some((flag, _)) = self.disk_scan_worker.take() {
             flag.store(true, Ordering::Relaxed);
+            self.disk_progress = None;
             self.set_mode_status(Mode::DiskAnalyzer, copy::SCAN_CANCELED);
             self.ensure_frame_timer();
             self.invalidate();
@@ -1936,16 +1965,23 @@ impl State {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let progress = Arc::new(ScanProgress::new());
+        let worker_progress = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()
             .name("disk-scan".into())
             .spawn(move || {
-                let res = analyzer::scan_path(&root, &worker_cancel);
+                let res = analyzer::scan_path_with_progress(
+                    &root,
+                    &worker_cancel,
+                    Some(&worker_progress),
+                );
                 if !worker_cancel.load(Ordering::Relaxed) {
                     drop(tx.send(res));
                 }
             }) {
             Ok(_) => {
+                self.disk_progress = Some(progress);
                 self.disk_scan_worker = Some((cancel, rx));
                 self.set_mode_status(Mode::DiskAnalyzer, copy::SCANNING_DISK);
                 self.ensure_frame_timer();
@@ -2119,13 +2155,16 @@ impl State {
         if self.repair_busy() || self.action_worker.is_some() || self.pending.is_some() {
             return;
         }
+        let progress = Arc::new(ScanProgress::new());
+        let worker_progress = Arc::clone(&progress);
         let (tx, rx) = mpsc::channel();
         match thread::Builder::new()
             .name("repair-scan".into())
             .spawn(move || {
-                drop(tx.send(repair::scan_system()));
+                drop(tx.send(repair::scan_system_with_progress(Some(&worker_progress))));
             }) {
             Ok(_) => {
+                self.repair_progress = Some(progress);
                 self.repair_scan_worker = Some(rx);
                 self.set_mode_status(Mode::SystemRepair, copy::REPAIR_SCANNING);
                 self.ensure_frame_timer();
@@ -2243,6 +2282,7 @@ impl State {
         match thread::Builder::new()
             .name("folder-dll-scan".into())
             .spawn(move || {
+                set_current_thread_below_normal();
                 let res = repair::scan_folder_for_missing_dlls(&folder, &worker_cancel);
                 if !worker_cancel.load(Ordering::Relaxed) {
                     drop(tx.send(res));
@@ -2620,7 +2660,9 @@ unsafe extern "system" fn window_procedure(window: Handle, msg: u32, w: usize, l
                 if state.telemetry_tick >= 36 {
                     state.telemetry_tick = 0;
                     state.telemetry = state.telemetry_sampler.sample(&state.drives);
-                    state.invalidate();
+                    if !state.wants_animation() {
+                        state.invalidate();
+                    }
                 }
             }
             COMMAND => match (w as u16, (w >> 16) as u16) {
@@ -2742,9 +2784,13 @@ fn open() -> io::Result<()> {
         disk_status: String::new(),
         repair_status: String::new(),
         catalog_worker: None,
+        catalog_progress: None,
         smart_scan_worker: None,
+        smart_progress: None,
         disk_scan_worker: None,
+        disk_progress: None,
         repair_scan_worker: None,
+        repair_progress: None,
         folder_scan_worker: None,
         sfc_verify_worker: None,
         action_worker: None,

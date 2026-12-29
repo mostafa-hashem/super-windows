@@ -501,10 +501,19 @@ pub fn repair_item_by_id(id: &str) -> Option<RepairItem> {
 }
 
 pub fn scan_system() -> RepairScanReport {
+    scan_system_with_progress(None)
+}
+
+pub fn scan_system_with_progress(progress: Option<&crate::win::ScanProgress>) -> RepairScanReport {
+    crate::win::set_current_thread_below_normal();
     let mut issues = Vec::new();
     let mut scanned = 0_usize;
     let (windows, sys32, syswow64) = windows_dirs();
 
+    if let Some(p) = progress {
+        p.mark_active(0);
+        p.set_detail("Checking Visual C++ 2005–2022 runtimes…");
+    }
     // 1. Visual C++ 2015-2022 (v14) — full DLL set
     check_vc_issue(
         &mut issues,
@@ -666,6 +675,11 @@ pub fn scan_system() -> RepairScanReport {
         "/q",
     );
 
+    if let Some(p) = progress {
+        p.mark_done(0);
+        p.mark_active(2);
+        p.set_detail("Checking WebView2 & .NET Desktop runtimes…");
+    }
     // 4. WebView2 & .NET 8 / 9 Desktop Runtimes
     scanned += 1;
     if !webview2_installed()
@@ -686,6 +700,11 @@ pub fn scan_system() -> RepairScanReport {
         issues.push(item);
     }
 
+    if let Some(p) = progress {
+        p.mark_done(2);
+        p.mark_active(1);
+        p.set_detail("Checking DirectX legacy gaming DLLs…");
+    }
     // 5. DirectX End-User Legacy DLLs (x64 + x86)
     scanned += DX_LEGACY_DLLS.len() * 2;
     let (dx64_found, dx64_missing) = check_dlls(&sys32, DX_LEGACY_DLLS);
@@ -727,6 +746,11 @@ pub fn scan_system() -> RepairScanReport {
         });
     }
 
+    if let Some(p) = progress {
+        p.mark_done(1);
+        p.mark_active(3);
+        p.set_detail("Verifying core Windows system DLLs…");
+    }
     // 6. Core Windows System DLL integrity check (System32 + SysWOW64)
     for (dir, arch_label) in [(&sys32, "x64"), (&syswow64, "x86")] {
         for &dll in CORE_SYSTEM_DLLS {
@@ -746,6 +770,10 @@ pub fn scan_system() -> RepairScanReport {
                 });
             }
         }
+    }
+
+    if let Some(p) = progress {
+        p.mark_done(3);
     }
 
     issues.sort_by(|a, b| {

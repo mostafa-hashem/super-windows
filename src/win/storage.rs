@@ -1,10 +1,13 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
-use super::{GetDriveTypeW, Handle, from_wide, wide};
+use super::{
+    GetDriveTypeW, Handle, ScanProgress, from_wide, scan_worker_budget,
+    set_current_thread_below_normal, wide,
+};
 
 const DRIVE_FIXED: u32 = 3;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -17,7 +20,6 @@ const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
 const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
 const SHERB_NOSOUND: u32 = 0x0000_0004;
-const MAX_PARALLEL_WORKERS: usize = 8;
 const MAX_LARGE_FILES: usize = 100;
 
 #[repr(C)]
@@ -484,6 +486,20 @@ pub fn scan_children_parallel(
     big_file_threshold: u64,
     cancel: &AtomicBool,
 ) -> TreeScan {
+    scan_children_parallel_with_progress(root, big_file_threshold, cancel, None)
+}
+
+pub fn scan_children_parallel_with_progress(
+    root: &Path,
+    big_file_threshold: u64,
+    cancel: &AtomicBool,
+    progress: Option<&ScanProgress>,
+) -> TreeScan {
+    set_current_thread_below_normal();
+    if let Some(p) = progress {
+        p.mark_active(0);
+        p.set_detail(&format!("Reading {}", root.display()));
+    }
     let pattern = search_pattern(root);
     let mut data = std::mem::MaybeUninit::<FindData>::uninit();
     // FindFirstFileExW initializes data on success and returns a handle closed by FindHandle.
@@ -497,12 +513,18 @@ pub fn scan_children_parallel(
             FIND_FIRST_EX_LARGE_FETCH,
         )
     };
+    if let Some(p) = progress {
+        p.mark_done(0);
+    }
     if handle.is_null() || handle as isize == INVALID_HANDLE {
         return TreeScan {
             total_bytes: 0,
             entries: Vec::new(),
             large_files: Vec::new(),
         };
+    }
+    if let Some(p) = progress {
+        p.mark_active(1);
     }
     let handle = FindHandle(handle);
     let mut entry = unsafe { data.assume_init() };
@@ -521,6 +543,9 @@ pub fn scan_children_parallel(
                 } else {
                     let size = ((entry.file_size_high as u64) << 32) | entry.file_size_low as u64;
                     total_bytes = total_bytes.saturating_add(size);
+                    if let Some(p) = progress {
+                        p.add_bytes(size);
+                    }
                     let item = ScannedEntry {
                         name,
                         path,
@@ -544,20 +569,38 @@ pub fn scan_children_parallel(
         }
     }
 
-    let workers = child_dirs.len().clamp(1, MAX_PARALLEL_WORKERS);
+    if let Some(p) = progress {
+        p.mark_done(1);
+        p.mark_active(2);
+    }
+
     if !child_dirs.is_empty() && !cancel.load(Ordering::Relaxed) {
-        let chunk_size = child_dirs.len().div_ceil(workers);
+        let workers = scan_worker_budget(child_dirs.len());
+        let next_idx = AtomicUsize::new(0);
+        let dirs_ref = &child_dirs;
+        let next_ref = &next_idx;
         let results: Vec<(ScannedEntry, Vec<ScannedEntry>)> = thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in child_dirs.chunks(chunk_size) {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (name, path) in chunk {
+                    set_current_thread_below_normal();
+                    let mut out = Vec::new();
+                    loop {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some((name, path)) = dirs_ref.get(idx) else {
+                            break;
+                        };
+                        if let Some(p) = progress {
+                            p.set_detail(name);
+                        }
                         let (bytes, file_count, files) =
                             walk_dir_stats(path, Some(big_file_threshold), cancel);
+                        if let Some(p) = progress {
+                            p.record_item(bytes);
+                        }
                         out.push((
                             ScannedEntry {
                                 name: name.clone(),
@@ -587,9 +630,19 @@ pub fn scan_children_parallel(
         }
     }
 
+    if let Some(p) = progress {
+        p.mark_done(2);
+        p.mark_active(3);
+        p.set_detail("Ranking largest files…");
+    }
+
     entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
     large_files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
     large_files.truncate(MAX_LARGE_FILES);
+
+    if let Some(p) = progress {
+        p.mark_done(3);
+    }
 
     TreeScan {
         total_bytes,

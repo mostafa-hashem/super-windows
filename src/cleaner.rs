@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use crate::inventory::is_local_path;
@@ -11,7 +11,10 @@ use crate::win::process::{self, BlockingApp};
 use crate::win::storage::{
     self, dir_size_fast, empty_recycle_bin, fixed_drives, recycle_bin_stats,
 };
-use crate::win::{GetDriveTypeW, Handle, shell, wide};
+use crate::win::{
+    GetDriveTypeW, Handle, ScanProgress, scan_worker_budget, set_current_thread_below_normal,
+    shell, wide,
+};
 
 const REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
@@ -26,7 +29,6 @@ const MAX_SILENT_RECURSE_DEPTH: usize = 4;
 const MIN_ITEM_BYTES: u64 = 10 * 1024 * 1024;
 const MIN_PROJECT_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
 const MIN_DUPLICATE_ARCHIVE_BYTES: u64 = 500 * 1024 * 1024;
-const MAX_SCAN_WORKERS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CleanCategory {
@@ -45,6 +47,16 @@ impl CleanCategory {
         Self::ProjectBuild,
         Self::Duplicates,
     ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::System => 0,
+            Self::AppCache => 1,
+            Self::DevCache => 2,
+            Self::ProjectBuild => 3,
+            Self::Duplicates => 4,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,6 +178,14 @@ struct Discovery {
 }
 
 pub fn scan_all(cancel: &AtomicBool) -> Vec<CleanItem> {
+    scan_all_with_progress(cancel, None)
+}
+
+pub fn scan_all_with_progress(
+    cancel: &AtomicBool,
+    progress: Option<&ScanProgress>,
+) -> Vec<CleanItem> {
+    set_current_thread_below_normal();
     let mut discoveries = Vec::new();
     let local = shell::known_folder(&shell::LOCAL_DATA);
     let roaming = shell::known_folder(&shell::ROAMING_DATA);
@@ -175,26 +195,53 @@ pub fn scan_all(cancel: &AtomicBool) -> Vec<CleanItem> {
     let downloads = shell::known_folder(&shell::DOWNLOADS);
     let drives = fixed_drives();
 
+    if let Some(p) = progress {
+        p.mark_active(CleanCategory::System.index());
+        p.set_detail("Discovering system & temp folders…");
+    }
     collect_system_items(&mut discoveries, local.as_deref(), windows.as_deref());
+
+    if let Some(p) = progress {
+        p.mark_active(CleanCategory::AppCache.index());
+        p.set_detail("Discovering browser & GPU shader caches…");
+    }
     collect_app_cache_items(
         &mut discoveries,
         local.as_deref(),
         roaming.as_deref(),
         program_data.as_deref(),
     );
+
+    if let Some(p) = progress {
+        p.mark_active(CleanCategory::DevCache.index());
+        p.set_detail("Discovering developer caches…");
+    }
     collect_dev_cache_items(
         &mut discoveries,
         local.as_deref(),
         roaming.as_deref(),
         profile.as_deref(),
     );
+
+    if let Some(p) = progress {
+        p.mark_active(CleanCategory::ProjectBuild.index());
+        p.set_detail("Discovering project build artifacts…");
+    }
     collect_project_artifacts(&mut discoveries, profile.as_deref(), &drives, cancel);
+
+    if let Some(p) = progress {
+        p.mark_active(CleanCategory::Duplicates.index());
+        p.set_detail("Checking duplicate archives…");
+    }
     collect_duplicate_archives(&mut discoveries, downloads.as_deref(), &drives, cancel);
 
     let mut items = Vec::new();
 
     let (rb_bytes, rb_count) = recycle_bin_stats();
     if rb_bytes > 0 {
+        if let Some(p) = progress {
+            p.record_item(rb_bytes);
+        }
         items.push(CleanItem {
             id: "system:recycle-bin".to_owned(),
             category: CleanCategory::System,
@@ -208,20 +255,53 @@ pub fn scan_all(cancel: &AtomicBool) -> Vec<CleanItem> {
         });
     }
 
+    // Track remaining measurements per category so stages complete truthfully in real time.
+    let remaining: [AtomicUsize; 5] = std::array::from_fn(|_| AtomicUsize::new(0));
+    for candidate in &discoveries {
+        remaining[candidate.category.index()].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(p) = progress {
+        for (idx, count) in remaining.iter().enumerate() {
+            if count.load(Ordering::Relaxed) == 0 {
+                p.mark_done(idx);
+            }
+        }
+    }
+
     if !discoveries.is_empty() && !cancel.load(Ordering::Relaxed) {
-        let workers = discoveries.len().clamp(1, MAX_SCAN_WORKERS);
-        let chunk_size = discoveries.len().div_ceil(workers);
+        let workers = scan_worker_budget(discoveries.len());
+        let next_idx = AtomicUsize::new(0);
+        let discoveries_ref = &discoveries;
+        let remaining_ref = &remaining;
+        let next_ref = &next_idx;
         let measured: Vec<CleanItem> = thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in discoveries.chunks(chunk_size) {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 handles.push(scope.spawn(move || {
+                    set_current_thread_below_normal();
                     let mut out = Vec::new();
-                    for candidate in chunk {
+                    loop {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(candidate) = discoveries_ref.get(idx) else {
+                            break;
+                        };
+                        if let Some(p) = progress {
+                            p.set_detail(&candidate.title);
+                        }
                         if let Some(item) = measure_discovery(candidate, cancel) {
+                            if let Some(p) = progress {
+                                p.record_item(item.bytes);
+                            }
                             out.push(item);
+                        }
+                        let cat_idx = candidate.category.index();
+                        if remaining_ref[cat_idx].fetch_sub(1, Ordering::AcqRel) == 1
+                            && let Some(p) = progress
+                        {
+                            p.mark_done(cat_idx);
                         }
                     }
                     out
@@ -236,6 +316,14 @@ pub fn scan_all(cancel: &AtomicBool) -> Vec<CleanItem> {
             all
         });
         items.extend(measured);
+    }
+
+    if let Some(p) = progress
+        && !cancel.load(Ordering::Relaxed)
+    {
+        for idx in 0..5 {
+            p.mark_done(idx);
+        }
     }
 
     let mut seen_ids = HashSet::new();

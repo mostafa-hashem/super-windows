@@ -210,6 +210,16 @@ pub struct GlowStyle {
 }
 
 #[derive(Clone, Copy)]
+pub struct LiquidGlassStyle {
+    pub tint_top: u32,
+    pub tint_bottom: u32,
+    pub rim_outer: u32,
+    pub rim_specular: u32,
+    pub rim_bottom: u32,
+    pub shadow_alpha: u8,
+}
+
+#[derive(Clone, Copy)]
 pub struct RingStyle {
     pub ratio: f32,
     pub primary: Color,
@@ -684,35 +694,71 @@ impl Graphics {
         self.stroke_round_rect(stroke_rect, radius, rim, 1.0);
     }
 
-    /// Draws a squircle primary button with diagonal gradient, glass sheen, and crisp rim.
-    /// Outer bloom halo is composited separately via cached radial glow sprites.
-    pub fn draw_squircle_button(&self, rect: Rect, radius: f32, style: GlowStyle) {
+    /// Renders an authentic Apple Liquid Glass full capsule with refractive perimeter highlights.
+    pub fn draw_liquid_glass_capsule(&self, rect: Rect, style: LiquidGlassStyle) {
+        self.draw_liquid_glass_rounded(rect, rect.height() as f32 * 0.5, style);
+    }
+
+    /// Renders an authentic Apple Liquid Glass rounded surface with delicate curved specular rims.
+    /// Avoids harsh opaque half-height sheen slabs so ambient nebula colors refract cleanly through.
+    pub fn draw_liquid_glass_rounded(&self, rect: Rect, radius: f32, style: LiquidGlassStyle) {
         if rect.width() < 4 || rect.height() < 4 {
             return;
         }
-        let max_r = rect.height() as f32 * 0.5;
+        let max_r = (rect.width().min(rect.height()) as f32) * 0.5;
         let r = radius.clamp(1.0, max_r);
-        self.fill_round_rect_diagonal(rect, r, argb(252, style.start), argb(252, style.end));
-        let sheen = Rect::new(
-            rect.left + 2,
-            rect.top + 1,
-            rect.width().saturating_sub(4),
-            (rect.height() / 2).max(2),
-        );
-        self.fill_round_rect_gradient(
-            sheen,
-            (r - 1.5).max(1.5),
-            white_argb(66),
-            white_argb(0),
-            true,
-        );
-        let stroke_rect = Rect::new(
+        let d = r * 2.0;
+
+        // Subtle soft depth cushion underneath the floating glass.
+        if style.shadow_alpha > 0 {
+            let shadow = Rect::new(
+                rect.left,
+                rect.top + 2,
+                rect.width(),
+                rect.height().saturating_sub(1),
+            );
+            self.fill_round_rect(shadow, r, argb(style.shadow_alpha, 0x0006_0410));
+        }
+
+        // Translucent refractive glass interior.
+        self.fill_round_rect_gradient(rect, r, style.tint_top, style.tint_bottom, true);
+
+        // Full perimeter optical hairline rim.
+        let sr = Rect::new(
             rect.left,
             rect.top,
             rect.width().saturating_sub(1),
             rect.height().saturating_sub(1),
         );
-        self.stroke_round_rect(stroke_rect, r, style.rim, 1.25);
+        self.stroke_round_rect(sr, r, style.rim_outer, 1.0);
+
+        // Asymmetric curved top-left specular refraction (signature Liquid Glass edge light).
+        if (style.rim_specular >> 24) > 0
+            && let Some(pen) = Pen::round(style.rim_specular, 1.25)
+        {
+            let x = sr.left as f32;
+            let y = sr.top as f32;
+            let w = sr.width() as f32;
+            unsafe {
+                GdipDrawArc(self.0, pen.0, x, y, d, d, 186.0, 84.0);
+                let line_start = x + r;
+                let line_end = x + w - r;
+                if line_end > line_start + 1.0 {
+                    GdipDrawLine(self.0, pen.0, line_start, y, line_end, y);
+                }
+            }
+        }
+
+        // Subtle bottom-right refractive bounce arc.
+        if (style.rim_bottom >> 24) > 0
+            && let Some(pen) = Pen::round(style.rim_bottom, 1.0)
+        {
+            let x = sr.left as f32 + sr.width() as f32 - d;
+            let y = sr.top as f32 + sr.height() as f32 - d;
+            unsafe {
+                GdipDrawArc(self.0, pen.0, x, y, d, d, 8.0, 78.0);
+            }
+        }
     }
 
     pub fn draw_capsule_pill(

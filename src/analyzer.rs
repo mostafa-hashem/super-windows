@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use crate::cleaner::{PathProtection, classify_path_protection};
+use crate::win::ScanProgress;
 use crate::win::process;
 use crate::win::shell;
 use crate::win::storage::{self, DriveInfo, ScannedEntry};
@@ -33,13 +34,22 @@ pub fn drives() -> Vec<DriveInfo> {
 }
 
 pub fn scan_path(root: &Path, cancel: &AtomicBool) -> io::Result<AnalyzerSnapshot> {
-    scan_path_with_threshold(root, LARGE_FILE_THRESHOLD, cancel)
+    scan_path_with_progress(root, cancel, None)
+}
+
+pub fn scan_path_with_progress(
+    root: &Path,
+    cancel: &AtomicBool,
+    progress: Option<&ScanProgress>,
+) -> io::Result<AnalyzerSnapshot> {
+    scan_path_with_threshold(root, LARGE_FILE_THRESHOLD, cancel, progress)
 }
 
 fn scan_path_with_threshold(
     root: &Path,
     large_threshold: u64,
     cancel: &AtomicBool,
+    progress: Option<&ScanProgress>,
 ) -> io::Result<AnalyzerSnapshot> {
     if !root.exists() {
         return Err(io::Error::new(
@@ -47,7 +57,8 @@ fn scan_path_with_threshold(
             "The selected folder does not exist",
         ));
     }
-    let tree = storage::scan_children_parallel(root, large_threshold, cancel);
+    let tree =
+        storage::scan_children_parallel_with_progress(root, large_threshold, cancel, progress);
     let total = tree.total_bytes;
     let map_entry = |entry: ScannedEntry| {
         let protection = classify_path_protection(&entry.path);
@@ -180,7 +191,7 @@ mod tests {
         fs::write(small_dir.join("note.txt"), vec![0_u8; 100]).unwrap();
 
         let cancel = AtomicBool::new(false);
-        let snap = scan_path_with_threshold(&fixture.0, 200, &cancel).unwrap();
+        let snap = scan_path_with_threshold(&fixture.0, 200, &cancel, None).unwrap();
         assert_eq!(snap.total_bytes, 400);
         assert_eq!(snap.entries.len(), 2);
         assert_eq!(snap.entries[0].name, "videos");
