@@ -1104,7 +1104,7 @@ mod tests {
     #[ignore = "reads real application registrations and installed artwork"]
     fn resolves_live_desktop_and_store_artwork() {
         let started = std::time::Instant::now();
-        let catalog = crate::inventory::catalog();
+        let catalog = crate::inventory::catalog_with_progress(None);
         eprintln!("Catalog loaded in {:.2?}.", started.elapsed());
         assert!(
             catalog.classic_error.is_none(),

@@ -500,10 +500,6 @@ pub fn repair_item_by_id(id: &str) -> Option<RepairItem> {
     }
 }
 
-pub fn scan_system() -> RepairScanReport {
-    scan_system_with_progress(None)
-}
-
 pub fn scan_system_with_progress(progress: Option<&crate::win::ScanProgress>) -> RepairScanReport {
     crate::win::set_current_thread_below_normal();
     let mut issues = Vec::new();
@@ -1536,7 +1532,7 @@ mod tests {
 
     #[test]
     fn scan_system_verifies_components_and_returns_only_issues() {
-        let report = scan_system();
+        let report = scan_system_with_progress(None);
         assert!(
             report.scanned_count >= 90,
             "expected >= 90 checks, got {}",

@@ -177,10 +177,6 @@ struct Discovery {
     min_bytes: u64,
 }
 
-pub fn scan_all(cancel: &AtomicBool) -> Vec<CleanItem> {
-    scan_all_with_progress(cancel, None)
-}
-
 pub fn scan_all_with_progress(
     cancel: &AtomicBool,
     progress: Option<&ScanProgress>,

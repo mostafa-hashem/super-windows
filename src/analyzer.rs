@@ -33,10 +33,6 @@ pub fn drives() -> Vec<DriveInfo> {
     storage::fixed_drives()
 }
 
-pub fn scan_path(root: &Path, cancel: &AtomicBool) -> io::Result<AnalyzerSnapshot> {
-    scan_path_with_progress(root, cancel, None)
-}
-
 pub fn scan_path_with_progress(
     root: &Path,
     cancel: &AtomicBool,

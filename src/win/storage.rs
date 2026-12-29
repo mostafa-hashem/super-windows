@@ -481,14 +481,6 @@ pub fn dir_size_fast(root: &Path, cancel: &AtomicBool) -> (u64, u64) {
     (bytes, files)
 }
 
-pub fn scan_children_parallel(
-    root: &Path,
-    big_file_threshold: u64,
-    cancel: &AtomicBool,
-) -> TreeScan {
-    scan_children_parallel_with_progress(root, big_file_threshold, cancel, None)
-}
-
 pub fn scan_children_parallel_with_progress(
     root: &Path,
     big_file_threshold: u64,
@@ -697,7 +689,7 @@ mod tests {
         assert_eq!(bytes, 135);
         assert_eq!(files, 3);
 
-        let scan = scan_children_parallel(&fixture.0, 50, &cancel);
+        let scan = scan_children_parallel_with_progress(&fixture.0, 50, &cancel, None);
         assert_eq!(scan.total_bytes, 135);
         assert_eq!(scan.entries.len(), 3);
         assert_eq!(scan.entries[0].name, "beta");

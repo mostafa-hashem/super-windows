@@ -66,10 +66,6 @@ pub struct Catalog {
     pub package_error: Option<io::Error>,
 }
 
-pub fn catalog() -> Catalog {
-    catalog_with_progress(None)
-}
-
 pub fn catalog_with_progress(progress: Option<&crate::win::ScanProgress>) -> Catalog {
     crate::win::set_current_thread_below_normal();
     if let Some(p) = progress {
@@ -774,7 +770,7 @@ mod tests {
     #[test]
     #[ignore = "reads the current Windows desktop and packaged app inventory"]
     fn reads_live_inventory() {
-        let catalog = catalog();
+        let catalog = catalog_with_progress(None);
         assert!(
             catalog.classic_error.is_none(),
             "{:?}",
